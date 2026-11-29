@@ -299,6 +299,10 @@ typedef struct {
     int num_buffers;
     int hidden_size;
     int num_layers;
+    int num_heads;
+    int num_kv_heads;
+    int ffn_mult;
+    bool use_swiglu;
     float lr;
     float min_lr_ratio;
     bool anneal_lr;
@@ -348,13 +352,14 @@ typedef struct ObsTensor {
 // Note: experimental async path adds an extra slot dimension.
 struct RolloutBuf {
     Prec observations;  // (horizon, agents, input_size)
-    Prec initial_states;
     Float actions;      // (horizon, agents, num_atns) float32: large discrete IDs
     Prec values;        // (horizon, agents)
     Prec logprobs;      // ...
     Prec rewards;
     Prec terminals;
     Prec action_mask;   // (horizon, agents, mask_size)
+    Prec init_kv;       // (async_slots * agents, L * 2 * horizon * H) when kv_carry
+    Int init_ep_start;  // (async_slots * agents,) when kv_carry
 };
 
 // Buffers are initialized as raw structs with only shape information.
@@ -411,6 +416,19 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     view.rewards      = puf_time_view(base->rewards,      start_t, T);
     view.terminals    = puf_time_view(base->terminals,    start_t, T);
     view.action_mask  = puf_time_view(base->action_mask,  start_t, T);
+    if (base->init_kv.data != NULL) {
+        int slot = start_t / T;
+        long agents = base->observations.shape[1];
+        long kv_row = base->init_kv.shape[1];
+        view.init_kv = {
+            .data = base->init_kv.data + (int64_t)slot * agents * kv_row,
+            .shape = {agents, kv_row},
+        };
+        view.init_ep_start = {
+            .data = base->init_ep_start.data + (int64_t)slot * agents,
+            .shape = {agents},
+        };
+    }
     return view;
 }
 
@@ -463,7 +481,9 @@ typedef struct {
     Allocator activ_alloc;
     Prec param;
     Float master_weights;
-    Prec* buffer_states;    // [num_buffers]
+    Prec* kv_cache;         // [num_buffers] (L, 2, slice, T_cap, H)
+    Int* ep_start;          // [num_buffers] (slice,)
+    Int* prev_ep_start;     // [num_buffers] (slice,) when kv_carry
     Activations* buf_acts;  // [num_buffers]
 } Policy;
 
@@ -536,7 +556,6 @@ typedef struct PuffeRL {
     RolloutBuf train_rollouts;  // Pre-allocated transposed copy for train_impl
     EnvBuf env;
     TrainGraph train_buf;
-    Prec train_state;  // (L, A, H) carry in env order; graph reads with dest_off
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
     cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
@@ -703,60 +722,47 @@ __global__ void sample_logits(
     rng_states[idx] = state;
 }
 
-// Index into (L, agents, H): element-parallel over L*count*H.
-// state_row is agent index within the state tensor's agent dim.
-static __device__ long state_elem_idx(
-        int layer, int agents_stride, int state_row, int h, int H) {
-    return ((long)layer * agents_stride + state_row) * H + h;
-}
-
-// Copy buffer RNN state into rollout initial_states at t=0 (carry path).
-// Trainable policy only; src agents are 0..count, dst at dst_start.
-__global__ void snapshot_state(Prec dst, Prec src,
-        int dst_start, int count) {
-    int L = src.shape[0];
-    int H = src.shape[2];
-    int total = L * count * H;
+__global__ void fill_int_kernel(int* dst, int val, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) {
-        return;
+    if (idx < n) {
+        dst[idx] = val;
     }
-    int h = idx % H;
-    int rel = (idx / H) % count;
-    int layer = idx / (count * H);
-    long src_i = state_elem_idx(layer, (int)src.shape[1], rel, h, H);
-    long dst_i = state_elem_idx(layer, (int)dst.shape[1], dst_start + rel, h, H);
-    dst.data[dst_i] = src.data[src_i];
 }
 
-// View slot of full (slots, L, A, H) as (L, A, H).
-static Prec init_slot(Prec full, int slot) {
-    int L = (int)full.shape[1];
-    int A = (int)full.shape[2];
-    int H = (int)full.shape[3];
-    long stride = (long)L * A * H;
-    return {.data = full.data + (long)slot * stride, .shape = {L, A, H}};
-}
-
-// Zero RNN state for agents that just terminated. Same grid as snapshot
-// (L*count*H); non-terminal threads return after one terminal load.
-__global__ void zero_term_state(Prec state, Float terminals,
-        int state_start, int terminal_start, int count) {
-    int L = state.shape[0];
-    int H = state.shape[2];
-    int total = L * count * H;
+// Update per-agent episode start index for causal KV-cache masking.
+// When kv_offset == 0 (reset_every_horizon=1): t==0 resets to 0; term resets to t.
+// When kv_offset == horizon (kv_carry): t==0 carries prev_ep_start (unless term -> kv_offset);
+// t > 0 term resets to kv_offset + t.
+__global__ void update_ep_start(int* ep_start, const int* prev_ep_start,
+        const float* terminals, int term_start, int count, int t, int kv_offset) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) {
+    if (idx >= count) {
         return;
     }
-    int h = idx % H;
-    int rel = (idx / H) % count;
-    int layer = idx / (count * H);
-    if (terminals.data[terminal_start + rel] == 0.0f) {
+    if (kv_offset == 0) {
+        if (t == 0) {
+            ep_start[idx] = 0;
+        } else if (terminals[term_start + idx] != 0.0f) {
+            ep_start[idx] = t;
+        }
+    } else {
+        if (t == 0) {
+            ep_start[idx] = (terminals[term_start + idx] != 0.0f)
+                ? kv_offset : prev_ep_start[idx];
+        } else if (terminals[term_start + idx] != 0.0f) {
+            ep_start[idx] = kv_offset + t;
+        }
+    }
+}
+
+__global__ void update_prev_ep_start(int* prev_ep_start, const int* ep_start,
+        int count, int T) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) {
         return;
     }
-    long i = state_elem_idx(layer, (int)state.shape[1], state_start + rel, h, H);
-    state.data[i] = from_float(0.0f);
+    int s = ep_start[idx] - T;
+    prev_ep_start[idx] = s > 0 ? s : 0;
 }
 
 // Select time t, then agents [start, start+count). Rank-2 has F==0 (zero-term shape);
@@ -784,7 +790,6 @@ Float puf_slice(Float p, int t, int start, int count) {
 static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
-    int graph_slot = hypers->async ? pufferl->write_slot : 0;
     RolloutBuf rollouts = pufferl->rollouts;
     if (hypers->async) {
         rollouts = rollout_time_view(&pufferl->rollouts,
@@ -838,7 +843,8 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         Weights* w = (!pol->frozen && hypers->async)
             ? &pufferl->actor_weights : &pol->weights;
         Activations* acts = &pol->buf_acts[buf];
-        Prec* st = &pol->buffer_states[buf];
+        Prec kv = pol->kv_cache[buf];
+        Int ep = pol->ep_start[buf];
 
         int sub = start + off;
         Prec obs_b  = puf_slice(rollouts.observations, t, sub, n);
@@ -847,19 +853,29 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         Prec val_b  = puf_slice(rollouts.values,       t, sub, n);
         Prec mask_b = puf_slice(rollouts.action_mask,  t, sub, n);
 
-        // Per-policy state is compact (n agents); local index 0..n-1.
-        int state_n = (int)st->shape[0] * n * (int)st->shape[2];
-        zero_term_state<<<grid_size(state_n), BLOCK_SIZE, 0, stream>>>(
-            *st, env->terminals, 0, sub, n);
-
-        // Carry path: snapshot trainable policy state into per-slot initial_states.
-        if (!pol->frozen && t == 0 && rollouts.initial_states.data != NULL) {
-            Prec slot_st = init_slot(rollouts.initial_states, graph_slot);
-            snapshot_state<<<grid_size(state_n), BLOCK_SIZE, 0, stream>>>(
-                slot_st, *st, sub, n);
+        bool kv_carry = !hypers->reset_every_horizon;
+        int kv_offset = kv_carry ? hypers->horizon : 0;
+        if (kv_carry && t == 0 && b == 0 && rollouts.init_kv.data != NULL) {
+            Network* net = &pol->arch.network;
+            int d = net->hidden / net->num_heads;
+            int nkv = net->num_kv_heads;
+            int h_kv = nkv * d;
+            long kv_row = (long)net->num_layers * 2 * hypers->horizon * h_kv;
+            long total_pairs = (long)n * net->num_layers * 2 * nkv
+                * hypers->horizon * (d >> 1);
+            kv_snapshot_to_rollout_kernel<<<grid_size(total_pairs), BLOCK_SIZE, 0, stream>>>(
+                rollouts.init_kv.data + (int64_t)sub * kv_row, kv.data,
+                net->num_layers, n, nkv, hypers->horizon, d);
+            cudaMemcpyAsync(rollouts.init_ep_start.data + sub,
+                pol->prev_ep_start[buf].data, n * sizeof(int),
+                cudaMemcpyDeviceToDevice, stream);
         }
 
-        Prec dec = arch_forward(&pol->arch, *w, *acts, obs_b, *st, stream);
+        update_ep_start<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
+            ep.data, kv_carry ? pol->prev_ep_start[buf].data : NULL,
+            env->terminals.data, sub, n, t, kv_offset);
+
+        Prec dec = arch_forward(&pol->arch, *w, *acts, obs_b, kv, ep, t, stream);
 
         Prec p_logstd = {};
         DecoderWeights* dw = (DecoderWeights*)w->decoder;
@@ -874,6 +890,18 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             lp_b.data, val_b.data,
             pufferl->rng_states[buf] + off,
             mask_b.data, mask_stride);
+
+        if (kv_carry && t == hypers->horizon - 1) {
+            Network* net = &pol->arch.network;
+            int d = net->hidden / net->num_heads;
+            int nkv = net->num_kv_heads;
+            long total_pairs = (long)net->num_layers * n * nkv
+                * hypers->horizon * (d >> 1);
+            kv_rollover_kernel<<<grid_size(total_pairs), BLOCK_SIZE, 0, stream>>>(
+                kv.data, net->num_layers, n, nkv, hypers->horizon, d);
+            update_prev_ep_start<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
+                pol->prev_ep_start[buf].data, ep.data, n, hypers->horizon);
+        }
     }
 }
 
@@ -1213,10 +1241,19 @@ static void env_restart(PuffeRL* p) {
         }
         cpu_upload(p, 0, vec->total_agents, p->default_stream);
     }
+    bool kv_carry = !p->hypers.reset_every_horizon;
     for (int b = 0; b < p->num_policies; b++) {
         for (int i = 0; i < vec->buffers; i++) {
-            Prec* st = &p->policies[b].buffer_states[i];
-            cudaMemset(st->data, 0, numel(st->shape) * sizeof(precision_t));
+            Prec* kv = &p->policies[b].kv_cache[i];
+            Int* ep = &p->policies[b].ep_start[i];
+            cudaMemset(kv->data, 0, numel(kv->shape) * sizeof(precision_t));
+            cudaMemset(ep->data, 0, numel(ep->shape) * sizeof(int));
+            if (kv_carry) {
+                Int* pep = &p->policies[b].prev_ep_start[i];
+                int n = (int)numel(pep->shape);
+                fill_int_kernel<<<grid_size(n), BLOCK_SIZE>>>(
+                    pep->data, p->hypers.horizon, n);
+            }
         }
     }
     cudaDeviceSynchronize();
@@ -1404,6 +1441,17 @@ static Float slice_rows(Float p, int off, int n) {
     return out;
 }
 
+static Int slice_rows(Int p, int off, int n) {
+    int row = 1;
+    for (int i = 1; i < PUF_MAX_DIMS && p.shape[i]; i++) {
+        row *= (int)p.shape[i];
+    }
+    Int out = p;
+    out.data = p.data + (int64_t)off * row;
+    out.shape[0] = n;
+    return out;
+}
+
 // Transpose (A, B, C) → (B, A, C). Sequential, coalesced on dest rows.
 // Two types: actions are float32 (large discrete IDs); everything else is Prec.
 __global__ void transpose_102(precision_t* dst, const precision_t* src,
@@ -1488,15 +1536,6 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
         rollouts->rewards.data, -1.0f, 1.0f, numel(rollouts->rewards.shape));
 
-    if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
-        cudaMemsetAsync(pufferl->train_state.data, 0,
-            numel(pufferl->train_state.shape) * sizeof(precision_t), stream);
-    } else {
-        Prec slot_st = init_slot(src.initial_states, slot);
-        cudaMemcpyAsync(pufferl->train_state.data, slot_st.data,
-            numel(pufferl->train_state.shape) * sizeof(precision_t),
-            cudaMemcpyDeviceToDevice, stream);
-    }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
 
     int batch_size = hypers->total_agents * hypers->horizon;
@@ -1518,16 +1557,22 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         graph.mb_rewards = slice_rows(rollouts->rewards, dest_off, Nmb);
         graph.mb_values = slice_rows(rollouts->values, dest_off, Nmb);
         graph.mb_action_mask = slice_rows(rollouts->action_mask, dest_off, Nmb);
-        graph.mb_state = pufferl->train_state;
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
         if (dw_train->continuous) {
             p_logstd = dw_train->logstd;
         }
+        Prec mb_init_kv = {};
+        Int mb_init_ep = {};
+        if (!hypers->reset_every_horizon && src.init_kv.data != NULL) {
+            mb_init_kv = slice_rows(src.init_kv, dest_off, Nmb);
+            mb_init_ep = slice_rows(src.init_ep_start, dest_off, Nmb);
+        }
         Prec dec = arch_forward_train(&primary->arch, primary->weights,
-            pufferl->train_activs, graph.mb_obs, graph.mb_state,
-            graph.mb_terminals, dest_off, graph, p_logstd,
-            pufferl->act_sizes, pufferl->ppo_bufs.grad_logits.data,
+            pufferl->train_activs, graph.mb_obs, graph.mb_terminals,
+            mb_init_kv, mb_init_ep,
+            graph, p_logstd, pufferl->act_sizes,
+            pufferl->ppo_bufs.grad_logits.data,
             pufferl->ppo_bufs.grad_values.data, stream);
         puff_advantage<<<adv_grid, ADV_THREADS, 0, stream>>>(
             graph.mb_gae_v.data, graph.mb_rewards.data,
@@ -1778,12 +1823,19 @@ static void master_weights_setup(Float* mw, Prec* param,
 }
 
 PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
+    const char* ffn_type = puf_ini_get_str(ini, "policy", "ffn_type");
+    assert((strcmp(ffn_type, "relu2") == 0 || strcmp(ffn_type, "swiglu") == 0)
+        && "policy.ffn_type must be relu2 or swiglu");
     Hypers hypers = {
         .horizon = puf_ini_get(ini, "train", "horizon"),
         .total_agents = puf_ini_get(ini, "vec", "total_agents"),
         .num_buffers = puf_ini_get(ini, "vec", "num_buffers"),
         .hidden_size = puf_ini_get(ini, "policy", "hidden_size"),
         .num_layers = puf_ini_get(ini, "policy", "num_layers"),
+        .num_heads = puf_ini_get(ini, "policy", "num_heads"),
+        .num_kv_heads = puf_ini_get(ini, "policy", "num_kv_heads"),
+        .ffn_mult = puf_ini_get(ini, "policy", "ffn_mult"),
+        .use_swiglu = strcmp(ffn_type, "swiglu") == 0,
         .lr = puf_ini_get(ini, "train", "learning_rate"),
         .min_lr_ratio = puf_ini_get(ini, "train", "min_lr_ratio"),
         .anneal_lr = puf_ini_get(ini, "train", "anneal_lr") != 0,
@@ -1937,26 +1989,53 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         && "num_policies > 1 requires hist_policy_hidden_size and hist_policy_num_layers > 0");
     pufferl->policies = (Policy*)calloc(1, pufferl->num_policies * sizeof(Policy));
 
+    bool kv_carry = !hypers.reset_every_horizon;
+    int kv_t_cap = kv_carry ? 2 * horizon : horizon;
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
         pol->frozen = (b > 0);
         int h = pol->frozen ? hist_hidden : hidden_size;
         int L = pol->frozen ? hist_layers : num_layers;
+        int nh = hypers.num_heads > 0 ? hypers.num_heads : 1;
+        while (nh > 1 && (h % nh != 0 || (h / nh) % 2 != 0)) {
+            nh /= 2;
+        }
+        while ((h / nh) > 64 * PUF_MAX_PAIR_CHUNKS && (h % (nh * 2) == 0)) {
+            nh *= 2;
+        }
+        int nkv = hypers.num_kv_heads > 0 ? hypers.num_kv_heads : nh;
+        if (nkv > nh) nkv = nh;
+        while (nkv > 1 && (nh % nkv != 0)) {
+            nkv /= 2;
+        }
+        int d_head = h / nh;
+        int h_kv = nkv * d_head;
         int slice = vec->policy_layout[b + 1] - vec->policy_layout[b];
         assert(slice > 0 && "policy has no agents");
 
-        pol->arch = build_arch(input_size, h, L,
-            decoder_output_size, is_continuous, hypers.horizon);
+        pol->arch = build_arch(input_size, h, L, nh, nkv, hypers.ffn_mult,
+            decoder_output_size, is_continuous, hypers.horizon,
+            hypers.use_swiglu, kv_carry);
         pol->weights = weights_create(&pol->arch, &pol->params_alloc);
         Allocator* aalloc = pol->frozen ? &pol->activ_alloc : acts;
         pol->buf_acts = (Activations*)calloc(
             1, num_buffers * sizeof(Activations));
-        pol->buffer_states = (Prec*)calloc(1, num_buffers * sizeof(Prec));
+        pol->kv_cache = (Prec*)calloc(1, num_buffers * sizeof(Prec));
+        pol->ep_start = (Int*)calloc(1, num_buffers * sizeof(Int));
+        if (kv_carry) {
+            pol->prev_ep_start = (Int*)calloc(1, num_buffers * sizeof(Int));
+        }
         for (int i = 0; i < num_buffers; i++) {
             pol->buf_acts[i] = arch_reg_rollout(
                 &pol->arch, pol->weights, aalloc, slice);
-            pol->buffer_states[i] = {.shape = {L, slice, h}};
-            alloc_register(aalloc, &pol->buffer_states[i]);
+            pol->kv_cache[i] = {.shape = {L, 2, slice, kv_t_cap, h_kv}};
+            pol->ep_start[i] = {.shape = {slice}};
+            alloc_register(aalloc, &pol->kv_cache[i]);
+            alloc_register(aalloc, &pol->ep_start[i]);
+            if (kv_carry) {
+                pol->prev_ep_start[i] = {.shape = {slice}};
+                alloc_register(aalloc, &pol->prev_ep_start[i]);
+            }
         }
     }
 
@@ -1975,19 +2054,20 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     int rollout_horizon = async_slots * horizon;
     register_rollout_buffers(&pufferl->rollouts,
         acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
-    // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
-    if (!hypers.reset_every_horizon) {
-        pufferl->rollouts.initial_states = {
-            .shape = {async_slots, num_layers, total_agents, hidden_size}};
-        alloc_register(acts, &pufferl->rollouts.initial_states);
+    if (kv_carry) {
+        Network* pnet = &primary->arch.network;
+        int p_h_kv = pnet->num_kv_heads * (pnet->hidden / pnet->num_heads);
+        long kv_row = (long)num_layers * 2 * horizon * p_h_kv;
+        pufferl->rollouts.init_kv = {.shape = {(long)async_slots * total_agents, kv_row}};
+        pufferl->rollouts.init_ep_start = {.shape = {(long)async_slots * total_agents}};
+        alloc_register(acts, &pufferl->rollouts.init_kv);
+        alloc_register(acts, &pufferl->rollouts.init_ep_start);
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts,
         acts, total_agents, horizon, input_size, num_action_heads, act_n);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
-    pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
-    alloc_register(acts, &pufferl->train_state);
 
     cudaMalloc((void**)&pufferl->rng_offset, (num_buffers + 1) * sizeof(long));
     cudaMemset(pufferl->rng_offset, 0, (num_buffers + 1) * sizeof(long));
@@ -2471,16 +2551,6 @@ double rollout_start(PuffeRL* p, int slot) {
             n * sizeof(precision_t), cudaMemcpyDeviceToDevice, p->default_stream);
         cudaStreamSynchronize(p->default_stream);
     }
-    if (p->hypers.reset_every_horizon) {
-        for (int b = 0; b < p->num_policies; b++) {
-            for (int i = 0; i < p->hypers.num_buffers; i++) {
-                Prec* st = &p->policies[b].buffer_states[i];
-                cudaMemsetAsync(st->data, 0, numel(st->shape) * sizeof(precision_t),
-                    p->default_stream);
-            }
-        }
-        cudaStreamSynchronize(p->default_stream);
-    }
 
     double t0 = wall_clock();
     rollout_start(p);
@@ -2689,11 +2759,17 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int parallel = sweep_gpus / train_gpus;
     // Row 0 = staging for suggest; rows 1..parallel = per-slot copies for observe.
     float* samples = (float*)calloc((parallel + 1) * space->num, sizeof(float));
+    float* best_sample = (float*)calloc(space->num, sizeof(float));
     SweepJob* jobs = (SweepJob*)calloc(parallel, sizeof(SweepJob));
     int failed_workers = 0;
     int next_run_id = 0;
     int completed = 0;
     int active = 0;
+    int has_best = 0;
+    int best_run = -1;
+    float best_score = 0.0f;
+    float best_cost = 0.0f;
+    double best_steps = 0.0;
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
@@ -2837,8 +2913,34 @@ void run_sweep(Ini* ini, const char* exe_path) {
         printf("sweep run=%d score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
             job->run, job->result.score, job->result.cost, job->result.steps,
             job->random, job->gp_obs, job->pareto);
+        if (isfinite(job->result.score) && (!has_best
+                || direction * job->result.score > direction * best_score)) {
+            has_best = 1;
+            best_run = job->run;
+            best_score = job->result.score;
+            best_cost = job->result.cost;
+            best_steps = job->result.steps;
+            memcpy(best_sample, job->sample, space->num * sizeof(float));
+            printf("  NEW BEST run=%d score=%.4f cost=%.2fs:", best_run, best_score, best_cost);
+            for (int p = 0; p < space->num; p++) {
+                float val = space_unnormalize(&space->spaces[p], best_sample[p]);
+                printf(" --%s.%s=%.6g", params[p].section, params[p].key, val);
+            }
+            printf("\n");
+        }
+        fflush(stdout);
         completed++;
     }
+    if (has_best) {
+        printf("\n=== SWEEP BEST (run=%d score=%.4f cost=%.2fs steps=%.0f) ===\n",
+            best_run, best_score, best_cost, best_steps);
+        for (int p = 0; p < space->num; p++) {
+            float val = space_unnormalize(&space->spaces[p], best_sample[p]);
+            printf("  %s.%s = %.6g\n", params[p].section, params[p].key, val);
+        }
+        fflush(stdout);
+    }
+    free(best_sample);
 }
 
 // Sweep objective: bare names → env/<name>; keys with '/' used as-is.

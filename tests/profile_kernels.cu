@@ -31,10 +31,9 @@ void print_usage(const char* prog) {
     printf("Usage: %s <profile>\n", prog);
     printf("\nProfiles:\n");
     printf("  kernels        - All individual kernel microbenchmarks\n");
-    printf("  mingrugate     - MinGRU gate kernel only\n");
-    printf("  fusedscan      - MinGRU seq scan fwd+bwd\n");
+    printf("  attnrollout    - Transformer rollout decode kernel\n");
+    printf("  transformer    - Transformer train fwd+bwd (4 layers)\n");
     printf("    --batch N --horizon N --hidden N\n");
-    printf("  fusedscan-sweep - Seq scan vs T at fixed B*T=65536\n");
     printf("  samplelogits   - Sample logits kernel only\n");
     printf("  ppoloss        - PPO loss fused fwd+bwd kernel\n");
     printf("  im2col         - im2col + col2im (nmmo3 conv sizes, B=1024)\n");
@@ -103,168 +102,114 @@ inline float profile_kernel(kernel_fn fn, void* args) {
     return ms / TIMING_ITERS;
 }
 
-struct MingruGateProfile {
-    Prec state, combined, x_in, out, next_state;
+struct AttnRolloutProfile {
+    Prec qkv, k_cache, v_cache, out;
+    Int ep_start;
     Allocator alloc;
-    int B, H;
+    int B, nh, T, d, t;
 };
 
-MingruGateProfile* create_mingrugate(int B, int H) {
-    auto* p = (MingruGateProfile*)calloc(1, sizeof(MingruGateProfile));
-    p->B = B; p->H = H;
-    p->state     = {.shape = {B, H}};
-    p->combined  = {.shape = {B, 3*H}};
-    p->x_in      = {.shape = {B, H}};
-    p->out       = {.shape = {B, H}};
-    p->next_state = {.shape = {B, H}};
+AttnRolloutProfile* create_attnrollout(int B, int H, int T) {
+    auto* p = (AttnRolloutProfile*)calloc(1, sizeof(AttnRolloutProfile));
+    p->B = B; p->nh = 4; p->T = T; p->d = H / 4; p->t = T - 1;
+    p->qkv      = {.shape = {B, 3 * H}};
+    p->k_cache  = {.shape = {B, p->nh, T, p->d}};
+    p->v_cache  = {.shape = {B, p->nh, T, p->d}};
+    p->out      = {.shape = {B, H}};
+    p->ep_start = {.shape = {B}};
     p->alloc = {};
-    alloc_register(&p->alloc, &p->state);
-    alloc_register(&p->alloc, &p->combined);
-    alloc_register(&p->alloc, &p->x_in);
+    alloc_register(&p->alloc, &p->qkv);
+    alloc_register(&p->alloc, &p->k_cache);
+    alloc_register(&p->alloc, &p->v_cache);
     alloc_register(&p->alloc, &p->out);
-    alloc_register(&p->alloc, &p->next_state);
+    alloc_register(&p->alloc, &p->ep_start);
     alloc_create(&p->alloc);
-
-    int N = B * H;
-    float* buf = (float*)malloc((N + 3*N + N) * sizeof(float));
-    for (int i = 0; i < N; ++i) buf[i] = fabsf(rand1()) + 0.1f;
-    float_to_device(p->state.data, buf, N);
-    for (int i = 0; i < 3*N; ++i) buf[i] = rand1() * 5.0f;
-    float_to_device(p->combined.data, buf, 3*N);
-    for (int i = 0; i < N; ++i) buf[i] = rand1();
-    float_to_device(p->x_in.data, buf, N);
-    free(buf);
     return p;
 }
 
-void run_mingrugate(MingruGateProfile* p) {
-    mingru_gate<<<grid_size(p->B * p->H), BLOCK_SIZE>>>(
-        p->out.data, p->next_state.data, p->combined.data,
-        p->state.data, p->x_in.data, p->H, p->B);
+void run_attnrollout(AttnRolloutProfile* p) {
+    int sub = pair_sub_width(p->d);
+    attn_rollout_decode_kernel<<<sub_grid(p->B * p->nh, sub), BLOCK_SIZE>>>(
+        p->out.data, p->k_cache.data, p->v_cache.data, p->qkv.data,
+        p->ep_start.data, p->B, p->nh, p->T, p->d, p->t, sub);
 }
 
-void profile_mingrugate(int B, int H) {
-    printf("mingru_gate (B=%d, H=%d)\n", B, H);
-    auto* p = create_mingrugate(B, H);
-    float ms = profile_kernel((kernel_fn)run_mingrugate, p);
-    print_timing("forward", ms, B);
+void profile_attnrollout(int B, int H, int T) {
+    printf("attn_rollout_decode (B=%d, H=%d, T=%d, t=%d)\n", B, H, T, T - 1);
+    auto* p = create_attnrollout(B, H, T);
+    float ms = profile_kernel((kernel_fn)run_attnrollout, p);
+    print_timing("decode", ms, B);
     printf("\n");
     cudaFree(p->alloc.mem);
     free(p);
 }
 
-struct FusedScanProfile {
-    PrefixScan scan;
-    Prec grad_out, grad_next_state;
-    Allocator alloc;
+struct TransformerProfile {
+    Network net;
+    TransformerWeights* tw;
+    TransformerActivations* ta;
+    Prec x, terms, grad_out;
+    Allocator params, acts, grads;
     int B, T, H;
 };
 
-FusedScanProfile* create_fusedscan(int B, int T, int H) {
-    auto* p = (FusedScanProfile*)calloc(1, sizeof(FusedScanProfile));
+TransformerProfile* create_transformer_prof(int B, int T, int H) {
+    auto* p = (TransformerProfile*)calloc(1, sizeof(TransformerProfile));
     p->B = B; p->T = T; p->H = H;
-
-    PrefixScan& s = p->scan;
-    s.B = B; s.T = T; s.H = H;
-
-    // Allocator needs Prec/Float, but PrefixScan uses raw ptrs
-    // for combined/state/input. Allocate those via tensors then assign.
-    Prec combined_t = {.shape = {B, T, 3*H}};
-    Prec state_t    = {.shape = {B, H}};
-    Prec input_t    = {.shape = {B, T, H}};
-
-    s.out            = {.shape = {B, T, H}};
-    s.next_state     = {.shape = {B, H}};
-    s.scan_h         = {.shape = {B, T, H}};
-    s.grad_combined  = {.shape = {B, T, 3*H}};
-    s.grad_state     = {.shape = {B, H}};
-    s.grad_input     = {.shape = {B, T, H}};
-
-    p->grad_out        = {.shape = {B, T, H}};
-    p->grad_next_state = {.shape = {B, H}};
-
-    p->alloc = {};
-    alloc_register(&p->alloc, &combined_t);
-    alloc_register(&p->alloc, &state_t);
-    alloc_register(&p->alloc, &input_t);
-    alloc_register(&p->alloc, &s.out);
-    alloc_register(&p->alloc, &s.next_state);
-    alloc_register(&p->alloc, &s.scan_h);
-    alloc_register(&p->alloc, &s.grad_combined);
-    alloc_register(&p->alloc, &s.grad_state);
-    alloc_register(&p->alloc, &s.grad_input);
-    alloc_register(&p->alloc, &p->grad_out);
-    alloc_register(&p->alloc, &p->grad_next_state);
-    alloc_create(&p->alloc);
-
-    s.combined_ptr = combined_t.data;
-    s.state_ptr    = state_t.data;
-    s.input_ptr    = input_t.data;
-
-    int N_combined = B * T * 3 * H;
-    int N_state = B * H;
-    int N_out = B * T * H;
-    float* buf = (float*)malloc(N_combined * sizeof(float));
-    for (int i = 0; i < N_combined; ++i) buf[i] = rand1() * 5.0f;
-    float_to_device(s.combined_ptr, buf, N_combined);
-    for (int i = 0; i < N_state; ++i) buf[i] = fabsf(rand1()) + 0.1f;
-    float_to_device(s.state_ptr, buf, N_state);
-    for (int i = 0; i < N_out; ++i) buf[i] = rand1();
-    float_to_device(s.input_ptr, buf, N_out);
-    float_to_device(p->grad_out.data, buf, N_out);
-    for (int i = 0; i < N_state; ++i) buf[i] = rand1();
-    float_to_device(p->grad_next_state.data, buf, N_state);
-    free(buf);
+    p->net = {
+        .forward = transformer_forward,
+        .forward_train = transformer_forward_train,
+        .backward = transformer_backward,
+        .init_weights = transformer_init_weights,
+        .reg_params = transformer_reg_params,
+        .reg_train = transformer_reg_train,
+        .reg_rollout = transformer_reg_rollout,
+        .create_weights = transformer_create_weights,
+        .hidden = H, .num_layers = 4, .num_heads = 4,
+        .ffn_dim = 2 * H, .horizon = T,
+        .activation_size = sizeof(TransformerActivations),
+    };
+    p->tw = (TransformerWeights*)p->net.create_weights(&p->net);
+    p->net.reg_params(p->tw, &p->params);
+    p->ta = (TransformerActivations*)calloc(1, sizeof(TransformerActivations));
+    p->net.reg_train(p->tw, p->ta, &p->acts, &p->grads, B * T);
+    p->x = {.shape = {B, T, H}};
+    p->terms = {.shape = {B, T}};
+    p->grad_out = {.shape = {B, T, H}};
+    alloc_register(&p->acts, &p->x);
+    alloc_register(&p->acts, &p->terms);
+    alloc_register(&p->acts, &p->grad_out);
+    alloc_create(&p->params);
+    alloc_create(&p->acts);
+    alloc_create(&p->grads);
+    ulong seed = 42;
+    p->net.init_weights(p->tw, &seed, 0);
+    cudaDeviceSynchronize();
     return p;
 }
 
-void run_fusedscan_fwd(FusedScanProfile* p) {
-    mingru_scan_forward_seq<<<grid_size(p->B * p->H), BLOCK_SIZE>>>(p->scan);
+void run_transformer_fwd(TransformerProfile* p) {
+    p->net.forward_train(p->tw, p->x, p->terms, p->ta, 0);
 }
-void run_fusedscan_bwd(FusedScanProfile* p) {
-    mingru_scan_backward<<<grid_size(p->B * p->H), BLOCK_SIZE>>>(
-        p->scan, p->grad_out.data, p->grad_next_state.data);
+void run_transformer_bwd(TransformerProfile* p) {
+    p->net.backward(p->tw, p->grad_out, p->ta, 0);
+    puf_dw_join(0);
 }
 
-void profile_fusedscan(int B, int T, int H) {
-    printf("fused_scan seq (N=%d, B=%d T=%d H=%d)\n", B * T * H, B, T, H);
-    auto* p = create_fusedscan(B, T, H);
-    run_fusedscan_fwd(p);
+void profile_transformer(int B, int T, int H) {
+    printf("transformer 4L (B=%d T=%d H=%d)\n", B, T, H);
+    auto* p = create_transformer_prof(B, T, H);
+    run_transformer_fwd(p);
     cudaDeviceSynchronize();
-
-    float fwd = profile_kernel((kernel_fn)run_fusedscan_fwd, p);
-    print_timing("fwd seq", fwd, B * T);
-    run_fusedscan_fwd(p);
-    cudaDeviceSynchronize();
-    float bwd = profile_kernel((kernel_fn)run_fusedscan_bwd, p);
+    float fwd = profile_kernel((kernel_fn)run_transformer_fwd, p);
+    print_timing("fwd", fwd, B * T);
+    float bwd = profile_kernel((kernel_fn)run_transformer_bwd, p);
     print_timing("bwd", bwd, B * T);
-    printf("  %-28s %8.1f us\n", "fwd+bwd", (fwd + bwd) * 1000);
-    printf("\n");
-    cudaFree(p->alloc.mem);
+    printf("  %-28s %8.1f us\n\n", "fwd+bwd", (fwd + bwd) * 1000);
+    cudaFree(p->params.mem);
+    cudaFree(p->acts.mem);
+    cudaFree(p->grads.mem);
     free(p);
-}
-
-// Fixed B*T=65536: seq scan cost vs T.
-void profile_fusedscan_sweep(int H) {
-    const int mb = 65536;
-    const int Ts[] = {32, 48, 64, 96, 128, 192, 256, 384, 512};
-    printf("=== seq scan  H=%d  fixed B*T=%d ===\n", H, mb);
-    printf("%6s %6s %10s %10s %10s\n", "T", "B", "fwd", "bwd", "tot");
-    for (int i = 0; i < (int)(sizeof(Ts) / sizeof(Ts[0])); i++) {
-        int T = Ts[i];
-        int B = mb / T;
-        auto* p = create_fusedscan(B, T, H);
-        run_fusedscan_fwd(p);
-        cudaDeviceSynchronize();
-        float fs = profile_kernel((kernel_fn)run_fusedscan_fwd, p);
-        run_fusedscan_fwd(p);
-        cudaDeviceSynchronize();
-        float bwd = profile_kernel((kernel_fn)run_fusedscan_bwd, p);
-        printf("%6d %6d %8.1f us %8.1f us %8.1f us\n",
-            T, B, fs * 1000, bwd * 1000, (fs + bwd) * 1000);
-        cudaFree(p->alloc.mem);
-        free(p);
-    }
 }
 
 struct PPOProfile {
@@ -1358,12 +1303,10 @@ int main(int argc, char** argv) {
     warmup_gpu();
     bool run_all = strcmp(profile, "all") == 0;
 
-    if (strcmp(profile, "kernels") == 0 || strcmp(profile, "mingrugate") == 0 || run_all)
-        profile_mingrugate(BR, H_);
-    if (strcmp(profile, "kernels") == 0 || strcmp(profile, "fusedscan") == 0 || run_all)
-        profile_fusedscan(scan_batch, scan_T, scan_H);
-    if (strcmp(profile, "fusedscan-sweep") == 0)
-        profile_fusedscan_sweep(scan_H);
+    if (strcmp(profile, "kernels") == 0 || strcmp(profile, "attnrollout") == 0 || run_all)
+        profile_attnrollout(BR, H_, T_);
+    if (strcmp(profile, "kernels") == 0 || strcmp(profile, "transformer") == 0 || run_all)
+        profile_transformer(scan_batch, scan_T, scan_H);
     if (strcmp(profile, "kernels") == 0 || strcmp(profile, "samplelogits") == 0 || run_all)
         profile_samplelogits(BR, A_);
     if (strcmp(profile, "kernels") == 0 || strcmp(profile, "ppoloss") == 0 || run_all)
@@ -1380,9 +1323,8 @@ int main(int argc, char** argv) {
 
     if (!run_all
         && strcmp(profile, "kernels") != 0
-        && strcmp(profile, "mingrugate") != 0
-        && strcmp(profile, "fusedscan") != 0
-        && strcmp(profile, "fusedscan-sweep") != 0
+        && strcmp(profile, "attnrollout") != 0
+        && strcmp(profile, "transformer") != 0
         && strcmp(profile, "samplelogits") != 0
         && strcmp(profile, "ppoloss") != 0
         && strcmp(profile, "im2col") != 0
