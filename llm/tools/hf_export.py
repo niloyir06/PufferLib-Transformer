@@ -10,7 +10,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoConfig
 
 PUFLLM_MAGIC = 0x4D4C4650  # "PFLM"
-PUFLLM_VERSION = 1
+PUFLLM_VERSION = 2
+SUPPORTED_MODEL_TYPES = {"llama", "qwen2", "qwen3"}
 
 
 def pack_header(cfg_dict, dtype_code):
@@ -94,13 +95,54 @@ def write_tensor(fp, t, dtype_code):
         fp.write(t.to(torch.bfloat16).view(torch.uint16).numpy().tobytes())
 
 
+def validate_supported_model(model, hf_cfg, sd):
+    mtype = getattr(hf_cfg, "model_type", None)
+    if mtype not in SUPPORTED_MODEL_TYPES:
+        raise ValueError(
+            f"Unsupported model_type={mtype!r}; PufferLib-LLM supports {sorted(SUPPORTED_MODEL_TYPES)}"
+        )
+    act = getattr(hf_cfg, "hidden_act", "silu")
+    if act != "silu":
+        raise ValueError(f"Unsupported hidden_act={act!r}; only 'silu' (SwiGLU) is supported")
+    if bool(getattr(hf_cfg, "use_sliding_window", False)):
+        raise ValueError("Sliding-window attention is not supported")
+    layer_types = getattr(hf_cfg, "layer_types", None)
+    if layer_types and any(lt != "full_attention" for lt in layer_types):
+        raise ValueError(f"Non-full attention layer_types not supported: {set(layer_types)}")
+    if getattr(hf_cfg, "attn_logit_softcapping", None) is not None:
+        raise ValueError("Attention logit softcapping is not supported")
+    if getattr(hf_cfg, "final_logit_softcapping", None) is not None:
+        raise ValueError("Final logit softcapping is not supported")
+    if "model.layers.0.self_attn.o_proj.bias" in sd:
+        raise ValueError("o_proj bias is not supported")
+    if "model.layers.0.mlp.gate_proj.bias" in sd or "model.layers.0.mlp.down_proj.bias" in sd:
+        raise ValueError("MLP bias is not supported")
+
+    rotary = getattr(getattr(model, "model", None), "rotary_emb", None)
+    if rotary is None or not hasattr(rotary, "inv_freq"):
+        raise ValueError("Model does not expose model.model.rotary_emb.inv_freq")
+    attn_scale = float(getattr(rotary, "attention_scaling", 1.0))
+    if abs(attn_scale - 1.0) > 1e-6:
+        raise ValueError(
+            f"Unsupported RoPE attention_scaling={attn_scale} (only 1.0 is supported)"
+        )
+    inv_freq = rotary.inv_freq.detach().to(torch.float32).cpu().contiguous()
+    return inv_freq
+
+
 def export_model_obj(model, out_path, dtype="bf16"):
     dtype_code = 0 if dtype == "fp32" else 1
     sd = model.state_dict()
+    inv_freq = validate_supported_model(model, model.config, sd)
     cfg = extract_hf_config(model.config, sd)
+    if inv_freq.numel() != cfg["head_dim"] // 2:
+        raise ValueError(
+            f"RoPE inv_freq length {inv_freq.numel()} != head_dim//2 ({cfg['head_dim'] // 2})"
+        )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as fp:
         fp.write(pack_header(cfg, dtype_code))
+        fp.write(inv_freq.numpy().tobytes())
         write_tensor(fp, sd["model.embed_tokens.weight"], dtype_code)
         for l in range(cfg["num_layers"]):
             p = f"model.layers.{l}"
@@ -144,10 +186,15 @@ def import_pufllm_to_hf(puf_path, base_hf_id, out_dir):
     with open(puf_path, "rb") as fp:
         hdr = struct.unpack("<4I8i2f6i", fp.read(80))
         magic, ver, dtype_code, _ = hdr[:4]
-        assert magic == PUFLLM_MAGIC and ver == PUFLLM_VERSION
+        if magic != PUFLLM_MAGIC or ver not in (1, PUFLLM_VERSION):
+            raise ValueError(f"Unsupported .pufllm magic={hex(magic)} version={ver}")
         V, H, L, nh, nkv, d, F, max_seq = hdr[4:12]
         rope_theta, rms_eps = hdr[12:14]
         tie, has_qkv_bias, has_qk_norm = hdr[14:17]
+        if ver >= 2:
+            inv_freq_bytes = fp.read((d // 2) * 4)
+            if len(inv_freq_bytes) != (d // 2) * 4:
+                raise ValueError("Truncated .pufllm v2 inv_freq table")
         q_dim, kv_dim = nh * d, nkv * d
         qkv_dim = q_dim + 2 * kv_dim
 

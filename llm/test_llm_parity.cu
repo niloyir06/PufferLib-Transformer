@@ -35,19 +35,27 @@ int main(int argc, char** argv) {
     int grad_ckpt = atoi(argv[5]);
 
     FILE* bf = fopen(batch_path, "rb");
-    assert(bf);
-    int B, T, ce_chunk, dump_full_grads;
-    assert(fread(&B, 4, 1, bf) == 1);
-    assert(fread(&T, 4, 1, bf) == 1);
-    assert(fread(&ce_chunk, 4, 1, bf) == 1);
-    assert(fread(&dump_full_grads, 4, 1, bf) == 1);
+    LLM_CHECK(bf != nullptr, "failed to open batch file");
+    int B, T, ce_chunk, flags;
+    LLM_FREAD(&B, 4, 1, bf);
+    LLM_FREAD(&T, 4, 1, bf);
+    LLM_FREAD(&ce_chunk, 4, 1, bf);
+    LLM_FREAD(&flags, 4, 1, bf);
+    int dump_full_grads = flags & 1;
+    int has_doc_pos = (flags & 2) != 0;
     int N = B * T;
     int* h_tok = (int*)malloc(N * sizeof(int));
     int* h_tgt = (int*)malloc(N * sizeof(int));
     float* h_msk = (float*)malloc(N * sizeof(float));
-    assert(fread(h_tok, sizeof(int), N, bf) == (size_t)N);
-    assert(fread(h_tgt, sizeof(int), N, bf) == (size_t)N);
-    assert(fread(h_msk, sizeof(float), N, bf) == (size_t)N);
+    int* h_doc = has_doc_pos ? (int*)malloc(N * sizeof(int)) : nullptr;
+    int* h_pos = has_doc_pos ? (int*)malloc(N * sizeof(int)) : nullptr;
+    LLM_FREAD(h_tok, sizeof(int), N, bf);
+    LLM_FREAD(h_tgt, sizeof(int), N, bf);
+    LLM_FREAD(h_msk, sizeof(float), N, bf);
+    if (has_doc_pos) {
+        LLM_FREAD(h_doc, sizeof(int), N, bf);
+        LLM_FREAD(h_pos, sizeof(int), N, bf);
+    }
     fclose(bf);
 
     float valid_sum = 0.0f;
@@ -66,7 +74,7 @@ int main(int argc, char** argv) {
     m.init_train(B, T, ce_chunk, grad_ckpt != 0, true);
     m.zero_grads(0);
 
-    int *d_tok = nullptr, *d_tgt = nullptr;
+    int *d_tok = nullptr, *d_tgt = nullptr, *d_doc = nullptr, *d_pos = nullptr;
     float *d_msk = nullptr;
     LLM_CUDA_CHECK(cudaMalloc(&d_tok, N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_tgt, N * sizeof(int)));
@@ -74,11 +82,16 @@ int main(int argc, char** argv) {
     LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok, N * sizeof(int), cudaMemcpyHostToDevice));
     LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt, N * sizeof(int), cudaMemcpyHostToDevice));
     LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk, N * sizeof(float), cudaMemcpyHostToDevice));
+    if (has_doc_pos) {
+        LLM_CUDA_CHECK(cudaMalloc(&d_doc, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_pos, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMemcpy(d_doc, h_doc, N * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_pos, h_pos, N * sizeof(int), cudaMemcpyHostToDevice));
+    }
 
-    float loss_sum = m.forward_backward(d_tok, d_tgt, d_msk, B, T, grad_scale, true, 0);
+    float loss_sum = m.forward_backward(d_tok, d_tgt, d_msk, B, T, grad_scale, true, 0, d_doc, d_pos);
     float mean_loss = valid_sum > 0.0f ? (loss_sum / valid_sum) : 0.0f;
 
-    // Also compute first-token logits (or up to 4 rows) for exact logit check
     int logit_rows = (N < 4) ? N : 4;
     llm_t* d_sample_logits = nullptr;
     LLM_CUDA_CHECK(cudaMalloc(&d_sample_logits, (size_t)logit_rows * cfg.vocab_size * sizeof(llm_t)));
@@ -86,9 +99,9 @@ int main(int argc, char** argv) {
     LLM_CUDA_CHECK(cudaDeviceSynchronize());
 
     FILE* of = fopen(out_path, "wb");
-    assert(of);
-    fwrite(&mean_loss, sizeof(float), 1, of);
-    fwrite(&logit_rows, sizeof(int), 1, of);
+    LLM_CHECK(of != nullptr, "failed to open output file");
+    LLM_FWRITE(&mean_loss, sizeof(float), 1, of);
+    LLM_FWRITE(&logit_rows, sizeof(int), 1, of);
     dump_gpu_to_f32_file(of, d_sample_logits, (size_t)logit_rows * cfg.vocab_size);
     dump_gpu_to_f32_file(of, m.h_final, (size_t)N * cfg.hidden_size);
 
@@ -98,20 +111,20 @@ int main(int argc, char** argv) {
         dump_f32_gpu_to_file(of, m.d_embed_f32, (size_t)V * H);
         for (int l = 0; l < L; l++) {
             dump_f32_gpu_to_file(of, m.grads[l].norm1_f32, H);
-            dump_gpu_to_f32_file(of, m.grads[l].w_qkv, (size_t)qkv_dim * H);
+            dump_f32_gpu_to_file(of, m.grads[l].w_qkv, (size_t)qkv_dim * H);
             if (cfg.has_qkv_bias) dump_f32_gpu_to_file(of, m.grads[l].b_qkv_f32, qkv_dim);
             if (cfg.has_qk_norm) {
                 dump_f32_gpu_to_file(of, m.grads[l].q_norm_f32, d);
                 dump_f32_gpu_to_file(of, m.grads[l].k_norm_f32, d);
             }
-            dump_gpu_to_f32_file(of, m.grads[l].w_o, (size_t)H * q_dim);
+            dump_f32_gpu_to_file(of, m.grads[l].w_o, (size_t)H * q_dim);
             dump_f32_gpu_to_file(of, m.grads[l].norm2_f32, H);
-            dump_gpu_to_f32_file(of, m.grads[l].w_gate_up, (size_t)2 * F * H);
-            dump_gpu_to_f32_file(of, m.grads[l].w_down, (size_t)H * F);
+            dump_f32_gpu_to_file(of, m.grads[l].w_gate_up, (size_t)2 * F * H);
+            dump_f32_gpu_to_file(of, m.grads[l].w_down, (size_t)H * F);
         }
         dump_f32_gpu_to_file(of, m.d_final_norm_f32, H);
         if (!cfg.tie_word_embeddings) {
-            dump_gpu_to_f32_file(of, m.d_lm_head, (size_t)V * H);
+            dump_f32_gpu_to_file(of, m.d_lm_head, (size_t)V * H);
         }
     }
     fclose(of);
@@ -120,9 +133,13 @@ int main(int argc, char** argv) {
     cudaFree(d_tok);
     cudaFree(d_tgt);
     cudaFree(d_msk);
+    if (d_doc) cudaFree(d_doc);
+    if (d_pos) cudaFree(d_pos);
     free(h_tok);
     free(h_tgt);
     free(h_msk);
+    free(h_doc);
+    free(h_pos);
     m.free_all();
     be.destroy();
     return 0;

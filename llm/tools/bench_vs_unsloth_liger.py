@@ -29,7 +29,7 @@ PUFGRPO_MAGIC = 0x50524750
 def load_shard(path):
     with open(path, "rb") as fp:
         magic, ver, nseq, slen = struct.unpack("<4I", fp.read(16))
-        assert magic == PUFDATA_MAGIC and ver == 1
+        assert magic == PUFDATA_MAGIC and ver in (1, 2)
         total = nseq * slen
         toks = np.frombuffer(fp.read(total * 4), dtype=np.int32).reshape(nseq, slen).copy()
         tgts = np.frombuffer(fp.read(total * 4), dtype=np.int32).reshape(nseq, slen).copy()
@@ -39,11 +39,28 @@ def load_shard(path):
 
 def load_grpo_bank(path):
     with open(path, "rb") as fp:
-        magic, ver, nprompts, plen, V, eos, str_bytes = struct.unpack("<7I", fp.read(28))
-        assert magic == PUFGRPO_MAGIC and ver == 1
-        prompts = np.frombuffer(fp.read(nprompts * plen * 4), dtype=np.int32).reshape(nprompts, plen).copy()
-        answers = np.frombuffer(fp.read(nprompts * 4), dtype=np.int32).copy()
-    return prompts, answers, eos
+        magic, ver = struct.unpack("<2I", fp.read(8))
+        assert magic == PUFGRPO_MAGIC and ver in (1, 2)
+        if ver == 1:
+            nprompts, plen, V, eos, str_bytes = struct.unpack("<5I", fp.read(20))
+            prompts = np.frombuffer(fp.read(nprompts * plen * 4), dtype=np.int32).reshape(nprompts, plen).copy()
+            starts = np.zeros(nprompts, dtype=np.int32)
+            answers = np.frombuffer(fp.read(nprompts * 4), dtype=np.int32).copy()
+        else:
+            nprompts, plen, V, eos, pad, str_bytes = struct.unpack("<6I", fp.read(24))
+            prompts = np.frombuffer(fp.read(nprompts * plen * 4), dtype=np.int32).reshape(nprompts, plen).copy()
+            starts = np.frombuffer(fp.read(nprompts * 4), dtype=np.int32).copy()
+            answers = np.frombuffer(fp.read(nprompts * 4), dtype=np.int32).copy()
+    return prompts, starts, answers, eos
+
+
+def cosine_lr(step, warmup, total, base_lr, min_ratio=0.1):
+    if warmup > 0 and step < warmup:
+        return base_lr * ((step + 1) / float(warmup))
+    if total <= warmup:
+        return base_lr
+    prog = min(1.0, (step - warmup) / float(total - warmup))
+    return base_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + np.cos(np.pi * prog)))
 
 
 def apply_liger(hf_id):
@@ -128,7 +145,7 @@ def run_sft_liger(hf_id, data_path, B, T, accum, steps, lr, lora_rank, lora_alph
           f"| steady_tok/s={tps:.0f} | peak_VRAM={peak_gb:.2f} GB")
 
 
-def run_sft_unsloth(hf_id, data_path, B, T, accum, steps, lr, lora_rank, lora_alpha, grad_ckpt):
+def run_sft_unsloth(hf_id, data_path, B, T, accum, steps, lr, lora_rank, lora_alpha, grad_ckpt, warmup_lr=3):
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     toks, tgts, msks = load_shard(data_path)
@@ -154,28 +171,42 @@ def run_sft_unsloth(hf_id, data_path, B, T, accum, steps, lr, lora_rank, lora_al
     opt = torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
 
     cursor = 0
-    warmup = 3
+    warmup_bench = 3
     t_meas, tok_meas = 0.0, 0
     first_loss, last_loss = 0.0, 0.0
 
     for step in range(steps):
+        cur_lr = cosine_lr(step, warmup_lr, steps, lr)
+        for pg in opt.param_groups:
+            pg["lr"] = cur_lr
+
+        # Pre-stage all micro-batches & compute exact global valid-token denominator (like-for-like with PufferLib-LLM!)
+        mb_inps, mb_lbls, mb_valids = [], [], []
+        total_valid = 0
+        for a in range(accum):
+            idxs = [(cursor + b) % toks.shape[0] for b in range(B)]
+            cursor += B
+            lbl = np.full((B, T), -100, dtype=np.int64)
+            t_slice = tgts[idxs, : T - 1]
+            m_slice = msks[idxs, : T - 1]
+            lbl[:, 1:] = np.where((t_slice >= 0) & (m_slice > 0), t_slice, -100)
+            v_mb = int((lbl != -100).sum())
+            total_valid += v_mb
+            mb_inps.append(toks[idxs, :T])
+            mb_lbls.append(lbl)
+            mb_valids.append(v_mb)
+
         torch.cuda.synchronize()
         ts0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
         for a in range(accum):
-            idxs = [(cursor + b) % toks.shape[0] for b in range(B)]
-            cursor += B
-            inp = torch.tensor(toks[idxs, :T], dtype=torch.long, device="cuda")
-            lbl = np.full((B, T), -100, dtype=np.int64)
-            t_slice = tgts[idxs, : T - 1]
-            m_slice = msks[idxs, : T - 1]
-            lbl[:, 1:] = np.where((t_slice >= 0) & (m_slice > 0), t_slice, -100)
-            lbl_t = torch.tensor(lbl, dtype=torch.long, device="cuda")
-
+            inp = torch.tensor(mb_inps[a], dtype=torch.long, device="cuda")
+            lbl_t = torch.tensor(mb_lbls[a], dtype=torch.long, device="cuda")
             out = model(input_ids=inp, labels=lbl_t, use_cache=False)
-            (out.loss / accum).backward()
-            step_loss += float(out.loss.item()) / accum
+            w = mb_valids[a] / max(total_valid, 1)
+            (out.loss * w).backward()
+            step_loss += float(out.loss.item()) * w
 
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
@@ -184,7 +215,7 @@ def run_sft_unsloth(hf_id, data_path, B, T, accum, steps, lr, lora_rank, lora_al
         if step == 0:
             first_loss = step_loss
         last_loss = step_loss
-        if step >= warmup:
+        if step >= warmup_bench:
             t_meas += dt
             tok_meas += B * T * accum
 
@@ -217,7 +248,7 @@ def run_gen_unsloth(hf_id):
 def run_grpo_unsloth(hf_id, data_path, n_prompts, G, max_new, grpo_epochs, B_tr, steps, lr, lora_rank, lora_alpha, temp, kl_coef):
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    prompts, answers, eos = load_grpo_bank(data_path)
+    prompts, starts, answers, eos = load_grpo_bank(data_path)
     P_len = prompts.shape[1]
     B_ro = n_prompts * G
     inv_T = 1.0 / temp

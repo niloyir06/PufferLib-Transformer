@@ -10,28 +10,46 @@ struct SFTShard {
     int* tokens = nullptr;     // (num_seqs, seq_len)
     int* targets = nullptr;    // (num_seqs, seq_len)
     float* mask = nullptr;     // (num_seqs, seq_len)
+    int* doc_ids = nullptr;    // (num_seqs, seq_len)  -1 = padding, >=0 = packed doc index
+    int* pos_ids = nullptr;    // (num_seqs, seq_len)  per-doc position starting at 0
 
     void load(const char* path) {
         FILE* fp = fopen(path, "rb");
-        assert(fp && "failed to open .pufdata shard");
+        LLM_CHECK(fp != nullptr, "failed to open .pufdata shard");
         uint32_t magic = 0, ver = 0;
-        assert(fread(&magic, 4, 1, fp) == 1 && magic == PUFDATA_MAGIC);
-        assert(fread(&ver, 4, 1, fp) == 1 && ver == 1);
-        assert(fread(&num_seqs, 4, 1, fp) == 1);
-        assert(fread(&seq_len, 4, 1, fp) == 1);
+        LLM_FREAD(&magic, 4, 1, fp);
+        LLM_FREAD(&ver, 4, 1, fp);
+        LLM_CHECK(magic == PUFDATA_MAGIC && (ver == 1 || ver == 2), "bad .pufdata magic/version");
+        LLM_FREAD(&num_seqs, 4, 1, fp);
+        LLM_FREAD(&seq_len, 4, 1, fp);
+        LLM_CHECK(num_seqs > 0 && seq_len > 0, "empty .pufdata shard");
         size_t total = (size_t)num_seqs * seq_len;
         tokens = (int*)malloc(total * sizeof(int));
         targets = (int*)malloc(total * sizeof(int));
         mask = (float*)malloc(total * sizeof(float));
-        assert(fread(tokens, sizeof(int), total, fp) == total);
-        assert(fread(targets, sizeof(int), total, fp) == total);
-        assert(fread(mask, sizeof(float), total, fp) == total);
+        doc_ids = (int*)malloc(total * sizeof(int));
+        pos_ids = (int*)malloc(total * sizeof(int));
+        LLM_CHECK(tokens && targets && mask && doc_ids && pos_ids, "malloc failed loading .pufdata");
+        LLM_FREAD(tokens, sizeof(int), total, fp);
+        LLM_FREAD(targets, sizeof(int), total, fp);
+        LLM_FREAD(mask, sizeof(float), total, fp);
+        if (ver >= 2) {
+            LLM_FREAD(doc_ids, sizeof(int), total, fp);
+            LLM_FREAD(pos_ids, sizeof(int), total, fp);
+        } else {
+            for (int s = 0; s < num_seqs; s++) {
+                for (int t = 0; t < seq_len; t++) {
+                    doc_ids[(size_t)s * seq_len + t] = 0;
+                    pos_ids[(size_t)s * seq_len + t] = t;
+                }
+            }
+        }
         fclose(fp);
     }
 
     void free_all() {
-        free(tokens); free(targets); free(mask);
-        tokens = nullptr; targets = nullptr; mask = nullptr;
+        free(tokens); free(targets); free(mask); free(doc_ids); free(pos_ids);
+        tokens = nullptr; targets = nullptr; mask = nullptr; doc_ids = nullptr; pos_ids = nullptr;
     }
 };
 
@@ -50,17 +68,17 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
     if (m.lora_cfg.enabled()) {
         int r = m.lora_cfg.rank;
         for (int l = 0; l < L; l++) {
-            auto add_ab = [&](llm_t* A, llm_t* B, llm_t* dA, llm_t* dB, int Out, int In) {
+            auto add_ab = [&](llm_t* A, llm_t* B, float* dA, float* dB, int Out, int In) {
                 if (!A || !B) return;
-                opt.add_param(A, dA, nullptr, (size_t)r * In, r, In, true, false);
-                opt.add_param(B, dB, nullptr, (size_t)Out * r, Out, r, true, false);
+                opt.add_param(A, dA, (size_t)r * In, r, In, true, false);
+                opt.add_param(B, dB, (size_t)Out * r, Out, r, true, false);
                 trainable += (size_t)r * In + (size_t)Out * r;
             };
             if (m.lora[l].Aqkv) {
-                opt.add_param(m.lora[l].Aqkv, m.lora_grads[l].Aqkv, nullptr, (size_t)3 * r * H, 3 * r, H, true, false);
-                opt.add_param(m.lora[l].Bq, m.lora_grads[l].Bq, nullptr, (size_t)q_dim * r, q_dim, r, true, false);
-                opt.add_param(m.lora[l].Bk, m.lora_grads[l].Bk, nullptr, (size_t)kv_dim * r, kv_dim, r, true, false);
-                opt.add_param(m.lora[l].Bv, m.lora_grads[l].Bv, nullptr, (size_t)kv_dim * r, kv_dim, r, true, false);
+                opt.add_param(m.lora[l].Aqkv, m.lora_grads[l].Aqkv, (size_t)3 * r * H, 3 * r, H, true, false);
+                opt.add_param(m.lora[l].Bq, m.lora_grads[l].Bq, (size_t)q_dim * r, q_dim, r, true, false);
+                opt.add_param(m.lora[l].Bk, m.lora_grads[l].Bk, (size_t)kv_dim * r, kv_dim, r, true, false);
+                opt.add_param(m.lora[l].Bv, m.lora_grads[l].Bv, (size_t)kv_dim * r, kv_dim, r, true, false);
                 trainable += (size_t)3 * r * H + (size_t)(q_dim + 2 * kv_dim) * r;
             } else {
                 add_ab(m.lora[l].Aq, m.lora[l].Bq, m.lora_grads[l].Aq, m.lora_grads[l].Bq, q_dim, H);
@@ -69,9 +87,9 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
             }
             add_ab(m.lora[l].Ao, m.lora[l].Bo, m.lora_grads[l].Ao, m.lora_grads[l].Bo, H, q_dim);
             if (m.lora[l].Agu) {
-                opt.add_param(m.lora[l].Agu, m.lora_grads[l].Agu, nullptr, (size_t)2 * r * H, 2 * r, H, true, false);
-                opt.add_param(m.lora[l].Bg, m.lora_grads[l].Bg, nullptr, (size_t)F * r, F, r, true, false);
-                opt.add_param(m.lora[l].Bu, m.lora_grads[l].Bu, nullptr, (size_t)F * r, F, r, true, false);
+                opt.add_param(m.lora[l].Agu, m.lora_grads[l].Agu, (size_t)2 * r * H, 2 * r, H, true, false);
+                opt.add_param(m.lora[l].Bg, m.lora_grads[l].Bg, (size_t)F * r, F, r, true, false);
+                opt.add_param(m.lora[l].Bu, m.lora_grads[l].Bu, (size_t)F * r, F, r, true, false);
                 trainable += (size_t)2 * r * H + (size_t)2 * F * r;
             } else {
                 add_ab(m.lora[l].Ag, m.lora[l].Bg, m.lora_grads[l].Ag, m.lora_grads[l].Bg, F, H);
@@ -80,44 +98,96 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
             add_ab(m.lora[l].Ad, m.lora[l].Bd, m.lora_grads[l].Ad, m.lora_grads[l].Bd, H, F);
         }
     } else {
-        opt.add_param(m.embed, nullptr, m.d_embed_f32, (size_t)V * H, V, H, true, false);
+        opt.add_param(m.embed, m.d_embed_f32, (size_t)V * H, V, H, true, false);
         trainable += (size_t)V * H;
         for (int l = 0; l < L; l++) {
-            opt.add_param(m.layers[l].norm1, nullptr, m.grads[l].norm1_f32, H, 0, 0, false, false);
-            opt.add_param(m.layers[l].w_qkv, m.grads[l].w_qkv, nullptr, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
+            opt.add_param(m.layers[l].norm1, m.grads[l].norm1_f32, H, 0, 0, false, false);
+            opt.add_param(m.layers[l].w_qkv, m.grads[l].w_qkv, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
             trainable += H + (size_t)qkv_dim * H;
             if (m.cfg.has_qkv_bias) {
-                opt.add_param(m.layers[l].b_qkv, nullptr, m.grads[l].b_qkv_f32, qkv_dim, 0, 0, false, false);
+                opt.add_param(m.layers[l].b_qkv, m.grads[l].b_qkv_f32, qkv_dim, 0, 0, false, false);
                 trainable += qkv_dim;
             }
             if (m.cfg.has_qk_norm) {
-                opt.add_param(m.layers[l].q_norm, nullptr, m.grads[l].q_norm_f32, d, 0, 0, false, false);
-                opt.add_param(m.layers[l].k_norm, nullptr, m.grads[l].k_norm_f32, d, 0, 0, false, false);
+                opt.add_param(m.layers[l].q_norm, m.grads[l].q_norm_f32, d, 0, 0, false, false);
+                opt.add_param(m.layers[l].k_norm, m.grads[l].k_norm_f32, d, 0, 0, false, false);
                 trainable += 2 * d;
             }
-            opt.add_param(m.layers[l].w_o, m.grads[l].w_o, nullptr, (size_t)H * q_dim, H, q_dim, true, use_muon);
-            opt.add_param(m.layers[l].norm2, nullptr, m.grads[l].norm2_f32, H, 0, 0, false, false);
-            opt.add_param(m.layers[l].w_gate_up, m.grads[l].w_gate_up, nullptr, (size_t)2 * F * H, 2 * F, H, true, use_muon);
-            opt.add_param(m.layers[l].w_down, m.grads[l].w_down, nullptr, (size_t)H * F, H, F, true, use_muon);
+            opt.add_param(m.layers[l].w_o, m.grads[l].w_o, (size_t)H * q_dim, H, q_dim, true, use_muon);
+            opt.add_param(m.layers[l].norm2, m.grads[l].norm2_f32, H, 0, 0, false, false);
+            opt.add_param(m.layers[l].w_gate_up, m.grads[l].w_gate_up, (size_t)2 * F * H, 2 * F, H, true, use_muon);
+            opt.add_param(m.layers[l].w_down, m.grads[l].w_down, (size_t)H * F, H, F, true, use_muon);
             trainable += (size_t)H * q_dim + H + (size_t)2 * F * H + (size_t)H * F;
         }
-        opt.add_param(m.final_norm, nullptr, m.d_final_norm_f32, H, 0, 0, false, false);
+        opt.add_param(m.final_norm, m.d_final_norm_f32, H, 0, 0, false, false);
         trainable += H;
         if (!m.cfg.tie_word_embeddings) {
-            opt.add_param(m.lm_head, m.d_lm_head, nullptr, (size_t)V * H, V, H, true, false);
+            opt.add_param(m.lm_head, m.d_lm_head, (size_t)V * H, V, H, true, false);
             trainable += (size_t)V * H;
         }
     }
     return trainable;
 }
 
+static void llm_shuffle_indices(int* perm, int n, uint64_t& rng) {
+    for (int i = n - 1; i > 0; i--) {
+        rng += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        int j = (int)(z % (uint64_t)(i + 1));
+        int tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+    }
+}
+
+static double eval_sft_shard(LLMModel& m, const SFTShard& ev, int B, int T,
+        int* d_tok, int* d_tgt, float* d_msk, int* d_doc, int* d_pos, cudaStream_t stream) {
+    int N = B * T;
+    int* h_tok = (int*)malloc((size_t)N * sizeof(int));
+    int* h_tgt = (int*)malloc((size_t)N * sizeof(int));
+    float* h_msk = (float*)malloc((size_t)N * sizeof(float));
+    int* h_doc = (int*)malloc((size_t)N * sizeof(int));
+    int* h_pos = (int*)malloc((size_t)N * sizeof(int));
+    double loss_sum = 0.0, valid_sum = 0.0;
+    for (int s = 0; s < ev.num_seqs; s += B) {
+        int cur_b = (s + B <= ev.num_seqs) ? B : (ev.num_seqs - s);
+        for (int b = 0; b < cur_b; b++) {
+            int idx = s + b;
+            memcpy(h_tok + (size_t)b * T, ev.tokens + (size_t)idx * ev.seq_len, T * sizeof(int));
+            memcpy(h_tgt + (size_t)b * T, ev.targets + (size_t)idx * ev.seq_len, T * sizeof(int));
+            memcpy(h_msk + (size_t)b * T, ev.mask + (size_t)idx * ev.seq_len, T * sizeof(float));
+            memcpy(h_doc + (size_t)b * T, ev.doc_ids + (size_t)idx * ev.seq_len, T * sizeof(int));
+            memcpy(h_pos + (size_t)b * T, ev.pos_ids + (size_t)idx * ev.seq_len, T * sizeof(int));
+            for (int t = 0; t < T; t++) {
+                int tg = h_tgt[(size_t)b * T + t];
+                float mk = h_msk[(size_t)b * T + t];
+                if (tg >= 0 && mk > 0.0f) valid_sum += mk;
+            }
+        }
+        int cur_n = cur_b * T;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk, (size_t)cur_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_doc, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        loss_sum += m.forward_backward(d_tok, d_tgt, d_msk, cur_b, T, 0.0f, false, stream, d_doc, d_pos);
+    }
+    free(h_tok); free(h_tgt); free(h_msk); free(h_doc); free(h_pos);
+    return valid_sum > 0.0 ? (loss_sum / valid_sum) : 0.0;
+}
+
 static void run_sft(const char* model_path, const char* data_path, const char* out_path,
-        const LLMTrainConfig& tc, const LLMLoRAConfig& lc) {
+        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const char* eval_data_path = "") {
     LLMBackend be;
     be.init(tc.backend, 0, true);
 
     SFTShard shard;
     shard.load(data_path);
+    SFTShard eval_shard;
+    bool has_eval = (eval_data_path && eval_data_path[0]);
+    if (has_eval) eval_shard.load(eval_data_path);
+
     int T = (tc.seq_len > 0 && tc.seq_len <= shard.seq_len) ? tc.seq_len : shard.seq_len;
     int B = tc.micro_batch_size;
     int N = B * T;
@@ -136,10 +206,10 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
-    printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | ckpt=%d | cg=%d | opt=%s\n",
+    printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | ckpt=%d | cg=%d | shuf=%d | seed=%d | opt=%s\n",
         model_path, cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads,
         cfg.head_dim, cfg.vocab_size, lc.enabled() ? "LoRA" : "Full", lc.rank,
-        tc.grad_checkpoint, tc.use_cudagraphs, tc.use_muon ? "Muon+AdamW" : "AdamW");
+        tc.grad_checkpoint, tc.use_cudagraphs, tc.shuffle, tc.seed, tc.use_muon ? "Muon+AdamW" : "AdamW");
     printf("[SFT] trainable=%.2fM | data=%d seqs (T=%d) | B=%d accum=%d (eff_tok=%d) | VRAM=%.2f GB\n",
         (double)trainable / 1e6, shard.num_seqs, T, B, tc.grad_accum_steps,
         B * T * tc.grad_accum_steps, used_gb);
@@ -147,44 +217,54 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     cudaStream_t train_stream = nullptr;
     LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&train_stream, cudaStreamNonBlocking));
 
-    int *d_tok = nullptr, *d_tgt = nullptr;
+    int *d_tok = nullptr, *d_tgt = nullptr, *d_doc = nullptr, *d_pos = nullptr;
     float *d_msk = nullptr, *d_grad_scale = nullptr;
     LLM_CUDA_CHECK(cudaMalloc(&d_tok, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_tgt, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_msk, (size_t)N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_doc, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_pos, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_grad_scale, sizeof(float)));
     LLM_CUDA_CHECK(cudaMemset(d_tok, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_tgt, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_msk, 0, (size_t)N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_doc, 0, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_pos, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_grad_scale, 0, sizeof(float)));
 
     size_t step_N = (size_t)tc.grad_accum_steps * N;
-    int *h_tok = nullptr, *h_tgt = nullptr;
+    int *h_tok = nullptr, *h_tgt = nullptr, *h_doc = nullptr, *h_pos = nullptr;
     float *h_msk = nullptr, *h_grad_scale = nullptr, *h_loss_sum = nullptr;
     LLM_CUDA_CHECK(cudaHostAlloc(&h_tok, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_tgt, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_msk, step_N * sizeof(float), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_doc, step_N * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_pos, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_grad_scale, sizeof(float), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_loss_sum, sizeof(float), cudaHostAllocDefault));
 
-    // Optional full-microstep CUDA Graph capture (eliminates ~800-1200 CPU kernel launches/micro-step!)
+    // Optional full-microstep CUDA Graph capture (includes doc_ids & pos_ids for zero-leakage packed SFT!)
     cudaGraphExec_t fwd_bwd_exec = nullptr;
     if (tc.use_cudagraphs != 0) {
-        // 1 eager warmup pass initializes cuBLAS/cuBLASLt workspaces cleanly before capture
         m.zero_grads(train_stream);
         LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));
-        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream);
+        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
 
         cudaGraph_t graph = nullptr;
         LLM_CUDA_CHECK(cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeRelaxed));
-        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream);
+        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamEndCapture(train_stream, &graph));
         LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_bwd_exec, graph, nullptr, nullptr, 0));
         LLM_CUDA_CHECK(cudaGraphDestroy(graph));
         m.zero_grads(train_stream);
         LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
     }
+
+    int* seq_perm = (int*)malloc((size_t)shard.num_seqs * sizeof(int));
+    for (int i = 0; i < shard.num_seqs; i++) seq_perm[i] = i;
+    uint64_t shuf_rng = (uint64_t)tc.seed ^ 0x9E3779B97F4A7C15ULL;
+    if (tc.shuffle) llm_shuffle_indices(seq_perm, shard.num_seqs, shuf_rng);
 
     int cursor = 0;
     double t_start = llm_wall_time();
@@ -195,18 +275,22 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     for (int step = 0; step < tc.total_steps; step++) {
         double ts0 = llm_wall_time();
 
-        // Stage all grad_accum_steps micro-batches into pinned host memory & count valid tokens in 1 pass
         double total_valid = 0.0;
         for (int a = 0; a < tc.grad_accum_steps; a++) {
             size_t a_off = (size_t)a * N;
             for (int b = 0; b < B; b++) {
-                int sidx = cursor % shard.num_seqs;
-                cursor++;
+                if (cursor >= shard.num_seqs) {
+                    cursor = 0;
+                    if (tc.shuffle) llm_shuffle_indices(seq_perm, shard.num_seqs, shuf_rng);
+                }
+                int sidx = seq_perm[cursor++];
                 const int* st = shard.targets + (size_t)sidx * shard.seq_len;
                 const float* sm = shard.mask + (size_t)sidx * shard.seq_len;
                 memcpy(h_tok + a_off + (size_t)b * T, shard.tokens + (size_t)sidx * shard.seq_len, T * sizeof(int));
                 memcpy(h_tgt + a_off + (size_t)b * T, st, T * sizeof(int));
                 memcpy(h_msk + a_off + (size_t)b * T, sm, T * sizeof(float));
+                memcpy(h_doc + a_off + (size_t)b * T, shard.doc_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
+                memcpy(h_pos + a_off + (size_t)b * T, shard.pos_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
                 for (int t = 0; t < T; t++) {
                     if (st[t] >= 0 && sm[t] > 0.0f) total_valid += sm[t];
                 }
@@ -223,10 +307,12 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk + a_off, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, train_stream));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_doc + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
             if (fwd_bwd_exec) {
                 LLM_CUDA_CHECK(cudaGraphLaunch(fwd_bwd_exec, train_stream));
             } else {
-                m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, *h_grad_scale, nullptr, true, train_stream);
+                m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, *h_grad_scale, nullptr, true, train_stream, d_doc, d_pos);
             }
         }
         LLM_CUDA_CHECK(cudaMemcpyAsync(h_loss_sum, m.loss_accum, sizeof(float), cudaMemcpyDeviceToHost, train_stream));
@@ -250,25 +336,40 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
                 step + 1, tc.total_steps, mean_loss, gnorm, cur_lr, dt * 1000.0, (double)step_toks / dt);
             fflush(stdout);
         }
+        if (has_eval && tc.eval_interval > 0 && ((step + 1) % tc.eval_interval == 0 || step == tc.total_steps - 1)) {
+            double ev_loss = eval_sft_shard(m, eval_shard, B, T, d_tok, d_tgt, d_msk, d_doc, d_pos, train_stream);
+            printf("[EVAL] step=%4d/%d | eval_loss=%.4f\n", step + 1, tc.total_steps, ev_loss);
+            fflush(stdout);
+        }
+        if (tc.save_interval > 0 && (step + 1) % tc.save_interval == 0 && (step + 1) < tc.total_steps) {
+            char ckpt_path[512];
+            if (out_path && out_path[0]) snprintf(ckpt_path, sizeof(ckpt_path), "%s.step%d", out_path, step + 1);
+            else snprintf(ckpt_path, sizeof(ckpt_path), "ckpt_step%d.pufllm", step + 1);
+            printf("[SFT] Saving periodic checkpoint -> %s\n", ckpt_path);
+            m.save_weights(ckpt_path);
+        }
     }
 
     double total_wall = llm_wall_time() - t_start;
     double steady_tps = t_measured > 0.0 ? ((double)measured_tokens / t_measured) : 0.0;
-    printf("[SFT DONE] total_time=%.2fs | steady_tok/s=%.0f | VRAM=%.2f GB\n",
-        total_wall, steady_tps, used_gb);
+    printf("[SFT DONE] total_time=%.2fs | steady_tok/s=%.0f | skipped=%d | VRAM=%.2f GB\n",
+        total_wall, steady_tps, opt.skipped_steps, used_gb);
 
     if (out_path && out_path[0]) {
         printf("[SFT] Saving checkpoint (LoRA merged if active) -> %s\n", out_path);
         m.save_weights(out_path);
     }
 
+    free(seq_perm);
     if (fwd_bwd_exec) cudaGraphExecDestroy(fwd_bwd_exec);
     cudaStreamDestroy(train_stream);
     cudaFreeHost(h_tok); cudaFreeHost(h_tgt); cudaFreeHost(h_msk);
+    cudaFreeHost(h_doc); cudaFreeHost(h_pos);
     cudaFreeHost(h_grad_scale); cudaFreeHost(h_loss_sum);
-    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk); cudaFree(d_grad_scale);
+    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk); cudaFree(d_doc); cudaFree(d_pos); cudaFree(d_grad_scale);
     opt.destroy();
     m.free_all();
     shard.free_all();
+    if (has_eval) eval_shard.free_all();
     be.destroy();
 }

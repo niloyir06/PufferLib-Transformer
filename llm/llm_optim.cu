@@ -9,8 +9,7 @@
 
 struct LLMParamEntry {
     llm_t* weight = nullptr;      // Device weight (BF16 or FP32)
-    llm_t* grad_llm = nullptr;    // Device grad in llm_t (mutually exclusive with grad_f32)
-    float* grad_f32 = nullptr;    // Device grad in float32 (norms, biases, embed)
+    float* grad_f32 = nullptr;    // Device grad in FP32 (exact grad accumulation for all params!)
     size_t elems = 0;
     int rows = 0, cols = 0;       // 2D shape for Muon (0 = 1D / AdamW only)
     bool decay = true;            // Weight decay (false for 1D norms/biases)
@@ -30,14 +29,18 @@ __global__ void llm_grad_norm_sq_llm_kernel(float* __restrict__ out_sq,
 }
 
 __global__ void llm_grad_norm_sq_f32_kernel(float* __restrict__ out_sq,
+        unsigned int* __restrict__ nonfinite_flag,
         const float* __restrict__ g, size_t n) {
     __shared__ float smem[32];
     float acc = 0.0f;
+    unsigned int bad = 0u;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         float v = g[i];
+        if (!isfinite(v)) bad = 1u;
         acc += v * v;
     }
     acc = llm_block_sum(acc, smem);
+    if (bad && nonfinite_flag) atomicOr(nonfinite_flag, 1u);
     if (threadIdx.x == 0) atomicAdd(out_sq, acc);
 }
 
@@ -89,20 +92,25 @@ __global__ void llm_adamw_step_f32_grad_kernel(llm_t* __restrict__ w,
     w[i] = llm_from_f32(wi);
 }
 
-// Muon Nesterov momentum update: buf = mu*buf + g; out = mu*buf + g (cast to llm_t for NS5 GEMMs)
+// Muon Nesterov momentum update from FP32 grad: buf = mu*buf + g; out = mu*buf + g (cast to llm_t for NS5 GEMMs)
 __global__ void llm_muon_momentum_kernel(float* __restrict__ buf, llm_t* __restrict__ X_out,
-        const llm_t* __restrict__ g, size_t n, float mu, float grad_clip_scale) {
+        const float* __restrict__ g, size_t n, float mu, float grad_clip_scale) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float gf = llm_to_f32(g[i]) * grad_clip_scale;
+    float gf = g[i] * grad_clip_scale;
     float bi = mu * buf[i] + gf;
     buf[i] = bi;
     X_out[i] = llm_from_f32(mu * bi + gf);
 }
 
-__global__ void llm_scale_llm_kernel(llm_t* __restrict__ x, size_t n, float scale) {
+// Zero-CPU-sync device scaling by 1 / (sqrt(*norm_sq_d) + 1e-7f)
+__global__ void llm_scale_llm_by_norm_sq_kernel(llm_t* __restrict__ x,
+        const float* __restrict__ norm_sq_d, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = llm_from_f32(llm_to_f32(x[i]) * scale);
+    if (i < n) {
+        float inv_norm = rsqrtf(fmaxf(norm_sq_d[0], 0.0f) + 1e-14f);
+        x[i] = llm_from_f32(llm_to_f32(x[i]) * inv_norm);
+    }
 }
 
 // B = b * A + c * A2 (used inside Newton-Schulz-5: X <- a*X + (b*A + c*A^2)*X)
@@ -139,12 +147,14 @@ struct LLMOptimizer {
     llm_t* ns_A2 = nullptr;
     llm_t* ns_B = nullptr;
     float* norm_sq_d = nullptr;
+    unsigned int* nonfinite_d = nullptr;
 
     int step_count = 0;
+    int skipped_steps = 0;
 
-    void add_param(llm_t* w, llm_t* g_llm, float* g_f32, size_t elems,
+    void add_param(llm_t* w, float* g_f32, size_t elems,
             int rows, int cols, bool decay, bool muon) {
-        entries.push_back({w, g_llm, g_f32, elems, rows, cols, decay, muon});
+        entries.push_back({w, g_f32, elems, rows, cols, decay, muon});
     }
 
     void init(LLMBackend* backend) {
@@ -168,6 +178,7 @@ struct LLMOptimizer {
             }
         }
         state_alloc.reg(&norm_sq_d, 1);
+        state_alloc.reg(&nonfinite_d, 1);
         state_alloc.allocate(true);
 
         // Initialize FP32 master weights from loaded device weights
@@ -198,27 +209,36 @@ struct LLMOptimizer {
         return base_lr * (min_ratio + (1.0f - min_ratio) * cos_val);
     }
 
-    // Performs global grad-norm clipping + AdamW/Muon step. Returns global grad norm.
+    // Performs global grad-norm clipping + NaN/Inf skip guard + FP32-master AdamW/Muon step.
+    // Returns global grad norm (or NaN/Inf if step was safely skipped).
     float step(float lr, float muon_lr, float beta1, float beta2, float eps,
             float wd, float max_grad_norm, float muon_mu, cudaStream_t stream) {
-        step_count++;
         LLM_CUDA_CHECK(cudaMemsetAsync(norm_sq_d, 0, sizeof(float), stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(nonfinite_d, 0, sizeof(unsigned int), stream));
 
         int np = (int)entries.size();
         for (int i = 0; i < np; i++) {
             const auto& e = entries[i];
             int blocks = (int)((e.elems + LLM_BLOCK_SIZE - 1) / LLM_BLOCK_SIZE);
             if (blocks > 512) blocks = 512;
-            if (e.grad_f32) {
-                llm_grad_norm_sq_f32_kernel<<<blocks, LLM_BLOCK_SIZE, 0, stream>>>(norm_sq_d, e.grad_f32, e.elems);
-            } else {
-                llm_grad_norm_sq_llm_kernel<<<blocks, LLM_BLOCK_SIZE, 0, stream>>>(norm_sq_d, e.grad_llm, e.elems);
-            }
+            llm_grad_norm_sq_f32_kernel<<<blocks, LLM_BLOCK_SIZE, 0, stream>>>(
+                norm_sq_d, nonfinite_d, e.grad_f32, e.elems);
         }
         float h_norm_sq = 0.0f;
+        unsigned int h_nonfinite = 0u;
         LLM_CUDA_CHECK(cudaMemcpyAsync(&h_norm_sq, norm_sq_d, sizeof(float), cudaMemcpyDeviceToHost, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(&h_nonfinite, nonfinite_d, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
         LLM_CUDA_CHECK(cudaStreamSynchronize(stream));
         float gnorm = sqrtf(h_norm_sq);
+
+        if (h_nonfinite != 0u || !isfinite(h_norm_sq) || !isfinite(gnorm)) {
+            skipped_steps++;
+            fprintf(stderr, "[OPTIM WARNING] Non-finite gradient detected (gnorm=%.4g, flag=%u) — skipping step (total skipped=%d)\n",
+                gnorm, h_nonfinite, skipped_steps);
+            return NAN;
+        }
+
+        step_count++;
         float clip_scale = (max_grad_norm > 0.0f && gnorm > max_grad_norm)
             ? (max_grad_norm / (gnorm + 1e-6f)) : 1.0f;
 
@@ -230,29 +250,19 @@ struct LLMOptimizer {
             float wdi = e.decay ? wd : 0.0f;
             if (!e.use_muon) {
                 int g = llm_grid((long)e.elems);
-                if (e.grad_f32) {
-                    llm_adamw_step_f32_grad_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
-                        e.weight, masters[i], m_bufs[i], v_bufs[i], e.grad_f32, e.elems,
-                        lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
-                } else {
-                    llm_adamw_step_llm_grad_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
-                        e.weight, masters[i], m_bufs[i], v_bufs[i], e.grad_llm, e.elems,
-                        lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
-                }
+                llm_adamw_step_f32_grad_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
+                    e.weight, masters[i], m_bufs[i], v_bufs[i], e.grad_f32, e.elems,
+                    lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
             } else {
-                // Muon: Nesterov momentum + Frobenius normalize + 5-step Newton-Schulz orthogonalization
+                // Muon: Nesterov momentum + device-side Frobenius normalize (0 CPU syncs!) + 5-step NS
                 int R = e.rows, C = e.cols;
                 int g = llm_grid((long)e.elems);
                 llm_muon_momentum_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
-                    m_bufs[i], ns_X, e.grad_llm, e.elems, muon_mu, clip_scale);
+                    m_bufs[i], ns_X, e.grad_f32, e.elems, muon_mu, clip_scale);
                 LLM_CUDA_CHECK(cudaMemsetAsync(norm_sq_d, 0, sizeof(float), stream));
                 int nb = g > 512 ? 512 : g;
                 llm_grad_norm_sq_llm_kernel<<<nb, LLM_BLOCK_SIZE, 0, stream>>>(norm_sq_d, ns_X, e.elems);
-                float x_nsq = 0.0f;
-                LLM_CUDA_CHECK(cudaMemcpyAsync(&x_nsq, norm_sq_d, sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LLM_CUDA_CHECK(cudaStreamSynchronize(stream));
-                float inv_xnorm = 1.0f / (sqrtf(x_nsq) + 1e-7f);
-                llm_scale_llm_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(ns_X, e.elems, inv_xnorm);
+                llm_scale_llm_by_norm_sq_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(ns_X, norm_sq_d, e.elems);
 
                 // NS5 coefficients (Jordan / Keller Muon standard)
                 const float a_c = 3.4445f, b_c = -4.7750f, c_c = 2.0315f;

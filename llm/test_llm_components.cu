@@ -1,0 +1,371 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "llm_sft.cu"
+#include "llm_generate.cu"
+#include "llm_grpo.cu"
+
+static void dump_f32_gpu(FILE* fp, const float* d_ptr, size_t elems) {
+    float* h = (float*)malloc(elems * sizeof(float));
+    LLM_CUDA_CHECK(cudaMemcpy(h, d_ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+    LLM_FWRITE(h, sizeof(float), elems, fp);
+    free(h);
+}
+
+static void load_f32_to_llm(FILE* fp, llm_t* d_ptr, size_t elems) {
+    float* f = (float*)malloc(elems * sizeof(float));
+    LLM_FREAD(f, sizeof(float), elems, fp);
+    llm_t* h = (llm_t*)malloc(elems * sizeof(llm_t));
+    for (size_t i = 0; i < elems; i++) h[i] = llm_from_f32(f[i]);
+    LLM_CUDA_CHECK(cudaMemcpy(d_ptr, h, elems * sizeof(llm_t), cudaMemcpyHostToDevice));
+    free(h);
+    free(f);
+}
+
+// 1. LoRA Gradient Parity: load exact A & B weights from file, run fwd+bwd, dump loss + all FP32 LoRA grads!
+static void cmd_lora_parity(const char* mod_p, const char* bat_p, const char* lora_p,
+        const char* out_p, const char* backend_name, int grad_ckpt, int rank, float alpha) {
+    FILE* bf = fopen(bat_p, "rb");
+    LLM_CHECK(bf != nullptr, "failed to open batch");
+    int B, T, ce_chunk;
+    LLM_FREAD(&B, 4, 1, bf);
+    LLM_FREAD(&T, 4, 1, bf);
+    LLM_FREAD(&ce_chunk, 4, 1, bf);
+    int N = B * T;
+    int* h_tok = (int*)malloc(N * sizeof(int));
+    int* h_tgt = (int*)malloc(N * sizeof(int));
+    float* h_msk = (float*)malloc(N * sizeof(float));
+    LLM_FREAD(h_tok, sizeof(int), N, bf);
+    LLM_FREAD(h_tgt, sizeof(int), N, bf);
+    LLM_FREAD(h_msk, sizeof(float), N, bf);
+    fclose(bf);
+
+    float valid_sum = 0.0f;
+    for (int i = 0; i < N; i++) if (h_tgt[i] >= 0 && h_msk[i] > 0.0f) valid_sum += h_msk[i];
+    float grad_scale = valid_sum > 0.0f ? (1.0f / valid_sum) : 0.0f;
+
+    LLMBackend be;
+    be.init(backend_name, 0, false);
+    LLMModelConfig cfg = LLMModel::read_header(mod_p);
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(mod_p);
+    LLMLoRAConfig lc;
+    lc.rank = rank;
+    lc.alpha = alpha;
+    m.init_lora(lc, 73ULL);
+    m.init_train(B, T, ce_chunk, grad_ckpt != 0, false);
+
+    // Overwrite LoRA A & B with exact test tensors (non-zero B!) from Python
+    FILE* lf = fopen(lora_p, "rb");
+    LLM_CHECK(lf != nullptr, "failed to open lora_init");
+    int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
+    int q_dim = cfg.q_dim(), kv_dim = cfg.kv_dim();
+    for (int l = 0; l < L; l++) {
+        load_f32_to_llm(lf, m.lora[l].Aq, (size_t)rank * H);
+        load_f32_to_llm(lf, m.lora[l].Bq, (size_t)q_dim * rank);
+        load_f32_to_llm(lf, m.lora[l].Ak, (size_t)rank * H);
+        load_f32_to_llm(lf, m.lora[l].Bk, (size_t)kv_dim * rank);
+        load_f32_to_llm(lf, m.lora[l].Av, (size_t)rank * H);
+        load_f32_to_llm(lf, m.lora[l].Bv, (size_t)kv_dim * rank);
+        load_f32_to_llm(lf, m.lora[l].Ao, (size_t)rank * q_dim);
+        load_f32_to_llm(lf, m.lora[l].Bo, (size_t)H * rank);
+        load_f32_to_llm(lf, m.lora[l].Ag, (size_t)rank * H);
+        load_f32_to_llm(lf, m.lora[l].Bg, (size_t)F * rank);
+        load_f32_to_llm(lf, m.lora[l].Au, (size_t)rank * H);
+        load_f32_to_llm(lf, m.lora[l].Bu, (size_t)F * rank);
+        load_f32_to_llm(lf, m.lora[l].Ad, (size_t)rank * F);
+        load_f32_to_llm(lf, m.lora[l].Bd, (size_t)H * rank);
+    }
+    fclose(lf);
+
+    int *d_tok, *d_tgt;
+    float *d_msk;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_tgt, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_msk, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk, N * sizeof(float), cudaMemcpyHostToDevice));
+
+    m.zero_grads(0);
+    float loss_sum = m.forward_backward(d_tok, d_tgt, d_msk, B, T, grad_scale, true, 0);
+    float mean_loss = loss_sum / valid_sum;
+
+    FILE* of = fopen(out_p, "wb");
+    LLM_CHECK(of != nullptr, "failed to open out");
+    LLM_FWRITE(&mean_loss, sizeof(float), 1, of);
+    for (int l = 0; l < L; l++) {
+        dump_f32_gpu(of, m.lora_grads[l].Aq, (size_t)rank * H);
+        dump_f32_gpu(of, m.lora_grads[l].Bq, (size_t)q_dim * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Ak, (size_t)rank * H);
+        dump_f32_gpu(of, m.lora_grads[l].Bk, (size_t)kv_dim * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Av, (size_t)rank * H);
+        dump_f32_gpu(of, m.lora_grads[l].Bv, (size_t)kv_dim * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Ao, (size_t)rank * q_dim);
+        dump_f32_gpu(of, m.lora_grads[l].Bo, (size_t)H * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Ag, (size_t)rank * H);
+        dump_f32_gpu(of, m.lora_grads[l].Bg, (size_t)F * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Au, (size_t)rank * H);
+        dump_f32_gpu(of, m.lora_grads[l].Bu, (size_t)F * rank);
+        dump_f32_gpu(of, m.lora_grads[l].Ad, (size_t)rank * F);
+        dump_f32_gpu(of, m.lora_grads[l].Bd, (size_t)H * rank);
+    }
+    fclose(of);
+
+    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk);
+    free(h_tok); free(h_tgt); free(h_msk);
+    m.free_all();
+    be.destroy();
+}
+
+// 2. GRPO Gradient & Full-Weight Ref KL Parity: compares logprobs, metrics, and all grads vs PyTorch!
+static void cmd_grpo_parity(const char* mod_p, const char* ref_mod_p, const char* bat_p,
+        const char* out_p, const char* backend_name) {
+    FILE* bf = fopen(bat_p, "rb");
+    LLM_CHECK(bf != nullptr, "failed to open grpo batch");
+    int B, T, ce_chunk;
+    float inv_T, clip_eps, kl_coef;
+    LLM_FREAD(&B, 4, 1, bf);
+    LLM_FREAD(&T, 4, 1, bf);
+    LLM_FREAD(&ce_chunk, 4, 1, bf);
+    LLM_FREAD(&inv_T, 4, 1, bf);
+    LLM_FREAD(&clip_eps, 4, 1, bf);
+    LLM_FREAD(&kl_coef, 4, 1, bf);
+    int N = B * T;
+    int* h_tok = (int*)malloc(N * sizeof(int));
+    int* h_tgt = (int*)malloc(N * sizeof(int));
+    int* h_doc = (int*)malloc(N * sizeof(int));
+    int* h_pos = (int*)malloc(N * sizeof(int));
+    float* h_msk = (float*)malloc(N * sizeof(float));
+    float* h_olp = (float*)malloc(N * sizeof(float));
+    float* h_adv = (float*)malloc(N * sizeof(float));
+    LLM_FREAD(h_tok, sizeof(int), N, bf);
+    LLM_FREAD(h_tgt, sizeof(int), N, bf);
+    LLM_FREAD(h_doc, sizeof(int), N, bf);
+    LLM_FREAD(h_pos, sizeof(int), N, bf);
+    LLM_FREAD(h_msk, sizeof(float), N, bf);
+    LLM_FREAD(h_olp, sizeof(float), N, bf);
+    LLM_FREAD(h_adv, sizeof(float), N, bf);
+    fclose(bf);
+
+    float valid_sum = 0.0f;
+    for (int i = 0; i < N; i++) if (h_tgt[i] >= 0 && h_msk[i] > 0.0f) valid_sum += h_msk[i];
+    float grad_scale = valid_sum > 0.0f ? (1.0f / valid_sum) : 0.0f;
+
+    LLMBackend be;
+    be.init(backend_name, 0, false);
+    LLMModelConfig cfg = LLMModel::read_header(mod_p);
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(ref_mod_p);
+    void* ref_base = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&ref_base, m.param_alloc.total_bytes));
+    LLM_CUDA_CHECK(cudaMemcpy(ref_base, m.param_alloc.base, m.param_alloc.total_bytes, cudaMemcpyDeviceToDevice));
+    m.load_weights(mod_p);
+    m.init_train(B, T, ce_chunk, false, true);
+
+    int *d_tok, *d_tgt, *d_doc, *d_pos;
+    float *d_msk, *d_olp, *d_cur_lp, *d_ref_lp, *d_adv, *d_metrics;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_tgt, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_doc, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_pos, N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_msk, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_olp, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_cur_lp, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_ref_lp, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_adv, N * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_metrics, 3 * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_doc, h_doc, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_pos, h_pos, N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk, N * sizeof(float), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_olp, h_olp, N * sizeof(float), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_adv, h_adv, N * sizeof(float), cudaMemcpyHostToDevice));
+
+    // Compute live policy cur_lp & full-weight rebased ref_lp!
+    model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_cur_lp, B, T, inv_T, 0, d_doc, d_pos);
+    m.rebase_params(ref_base);
+    model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_ref_lp, B, T, inv_T, 0, d_doc, d_pos);
+    m.rebase_params(m.param_alloc.base);
+
+    m.zero_grads(0);
+    LLM_CUDA_CHECK(cudaMemset(d_metrics, 0, 3 * sizeof(float)));
+    model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, d_olp, d_ref_lp, d_adv, d_metrics,
+        B, T, inv_T, clip_eps, kl_coef, grad_scale, nullptr, 0, d_doc, d_pos);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    FILE* of = fopen(out_p, "wb");
+    LLM_CHECK(of != nullptr, "failed to open grpo out");
+    dump_f32_gpu(of, d_cur_lp, N);
+    dump_f32_gpu(of, d_ref_lp, N);
+    dump_f32_gpu(of, d_metrics, 3);
+    int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
+    int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
+    dump_f32_gpu(of, m.d_embed_f32, (size_t)V * H);
+    for (int l = 0; l < L; l++) {
+        dump_f32_gpu(of, m.grads[l].w_qkv, (size_t)qkv_dim * H);
+        dump_f32_gpu(of, m.grads[l].w_o, (size_t)H * q_dim);
+        dump_f32_gpu(of, m.grads[l].w_gate_up, (size_t)2 * F * H);
+        dump_f32_gpu(of, m.grads[l].w_down, (size_t)H * F);
+    }
+    fclose(of);
+
+    cudaFree(ref_base);
+    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_doc); cudaFree(d_pos);
+    cudaFree(d_msk); cudaFree(d_olp); cudaFree(d_cur_lp); cudaFree(d_ref_lp);
+    cudaFree(d_adv); cudaFree(d_metrics);
+    free(h_tok); free(h_tgt); free(h_doc); free(h_pos);
+    free(h_msk); free(h_olp); free(h_adv);
+    m.free_all();
+    be.destroy();
+}
+
+// 3. Optimizer Parity + NaN/Inf Skip Guard + Zero-Sync Muon Test!
+static void cmd_optim_test(const char* in_p, const char* out_p) {
+    FILE* inf = fopen(in_p, "rb");
+    LLM_CHECK(inf != nullptr, "failed to open optim input");
+    int R, C;
+    float lr, wd, max_gnorm;
+    LLM_FREAD(&R, 4, 1, inf);
+    LLM_FREAD(&C, 4, 1, inf);
+    LLM_FREAD(&lr, 4, 1, inf);
+    LLM_FREAD(&wd, 4, 1, inf);
+    LLM_FREAD(&max_gnorm, 4, 1, inf);
+    size_t n = (size_t)R * C;
+    float* h_w0 = (float*)malloc(n * sizeof(float));
+    float* h_g1 = (float*)malloc(n * sizeof(float));
+    float* h_g2 = (float*)malloc(n * sizeof(float));
+    LLM_FREAD(h_w0, sizeof(float), n, inf);
+    LLM_FREAD(h_g1, sizeof(float), n, inf);
+    LLM_FREAD(h_g2, sizeof(float), n, inf);
+    fclose(inf);
+
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    llm_t* d_w = nullptr;
+    float* d_g = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_w, n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_g, n * sizeof(float)));
+    llm_t* h_w_llm = (llm_t*)malloc(n * sizeof(llm_t));
+    for (size_t i = 0; i < n; i++) h_w_llm[i] = llm_from_f32(h_w0[i]);
+    LLM_CUDA_CHECK(cudaMemcpy(d_w, h_w_llm, n * sizeof(llm_t), cudaMemcpyHostToDevice));
+
+    LLMOptimizer opt;
+    opt.add_param(d_w, d_g, n, R, C, true, false);
+    opt.init(&be);
+
+    // Step 1 (valid)
+    LLM_CUDA_CHECK(cudaMemcpy(d_g, h_g1, n * sizeof(float), cudaMemcpyHostToDevice));
+    float gn1 = opt.step(lr, 1e-3f, 0.9f, 0.95f, 1e-8f, wd, max_gnorm, 0.95f, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    // Snapshot master weights before NaN step
+    float* h_before_nan = (float*)malloc(n * sizeof(float));
+    LLM_CUDA_CHECK(cudaMemcpy(h_before_nan, opt.masters[0], n * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Step 2 (INJECT NaN into gradient -> MUST skip and leave weights BIT-FOR-BIT unchanged!)
+    float* h_gnan = (float*)malloc(n * sizeof(float));
+    memcpy(h_gnan, h_g2, n * sizeof(float));
+    h_gnan[n / 2] = NAN;
+    LLM_CUDA_CHECK(cudaMemcpy(d_g, h_gnan, n * sizeof(float), cudaMemcpyHostToDevice));
+    float gn_nan = opt.step(lr, 1e-3f, 0.9f, 0.95f, 1e-8f, wd, max_gnorm, 0.95f, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CHECK(isnan(gn_nan) && opt.skipped_steps == 1 && opt.step_count == 1, "NaN step was NOT skipped!");
+
+    float* h_after_nan = (float*)malloc(n * sizeof(float));
+    LLM_CUDA_CHECK(cudaMemcpy(h_after_nan, opt.masters[0], n * sizeof(float), cudaMemcpyDeviceToHost));
+    LLM_CHECK(memcmp(h_before_nan, h_after_nan, n * sizeof(float)) == 0, "NaN step corrupted master weights!");
+
+    // Step 3 (valid g2 -> step_count becomes 2, must match PyTorch 2-step AdamW!)
+    LLM_CUDA_CHECK(cudaMemcpy(d_g, h_g2, n * sizeof(float), cudaMemcpyHostToDevice));
+    float gn2 = opt.step(lr, 1e-3f, 0.9f, 0.95f, 1e-8f, wd, max_gnorm, 0.95f, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CHECK(isfinite(gn2) && opt.step_count == 2 && opt.skipped_steps == 1, "Valid step after NaN failed!");
+
+    // Also verify zero-sync Muon step produces finite updated weights
+    llm_t* d_wm = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_wm, n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_wm, h_w_llm, n * sizeof(llm_t), cudaMemcpyHostToDevice));
+    LLMOptimizer opt_m;
+    opt_m.add_param(d_wm, d_g, n, R, C, true, true);
+    opt_m.init(&be);
+    LLM_CUDA_CHECK(cudaMemcpy(d_g, h_g1, n * sizeof(float), cudaMemcpyHostToDevice));
+    float gn_m = opt_m.step(lr, 1e-3f, 0.9f, 0.95f, 1e-8f, wd, max_gnorm, 0.95f, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CHECK(isfinite(gn_m), "Muon step returned non-finite gnorm");
+    float* h_muon_out = (float*)malloc(n * sizeof(float));
+    LLM_CUDA_CHECK(cudaMemcpy(h_muon_out, opt_m.masters[0], n * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < n; i++) LLM_CHECK(isfinite(h_muon_out[i]), "Muon produced non-finite weight");
+
+    FILE* of = fopen(out_p, "wb");
+    LLM_CHECK(of != nullptr, "failed to open optim out");
+    LLM_FWRITE(&gn1, sizeof(float), 1, of);
+    LLM_FWRITE(&gn2, sizeof(float), 1, of);
+    dump_f32_gpu(of, opt.masters[0], n);
+    fclose(of);
+
+    free(h_w0); free(h_g1); free(h_g2); free(h_w_llm);
+    free(h_before_nan); free(h_after_nan); free(h_gnan); free(h_muon_out);
+    cudaFree(d_w); cudaFree(d_g); cudaFree(d_wm);
+    opt.destroy(); opt_m.destroy(); be.destroy();
+}
+
+// 4. Variable-length left-padded Generation + EOS stop + RNG non-collision test!
+static void cmd_gen_leftpad(const char* mod_p, const char* in_p, const char* out_p,
+        int max_new, float temp, uint64_t seed, int eos_id, const char* backend_name) {
+    FILE* inf = fopen(in_p, "rb");
+    LLM_CHECK(inf != nullptr, "failed to open prompts bin");
+    int B, P_len;
+    LLM_FREAD(&B, 4, 1, inf);
+    LLM_FREAD(&P_len, 4, 1, inf);
+    int* h_prompts = (int*)malloc((size_t)B * P_len * sizeof(int));
+    int* h_pstarts = (int*)malloc((size_t)B * sizeof(int));
+    LLM_FREAD(h_prompts, sizeof(int), (size_t)B * P_len, inf);
+    LLM_FREAD(h_pstarts, sizeof(int), (size_t)B, inf);
+    fclose(inf);
+
+    LLMBackend be;
+    be.init(backend_name, 0, false);
+    LLMModelConfig cfg = LLMModel::read_header(mod_p);
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(mod_p);
+
+    LLMGenerator gen;
+    gen.init(&m, B, P_len + max_new, P_len);
+    int* h_out = (int*)malloc((size_t)B * max_new * sizeof(int));
+    gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out, nullptr, h_pstarts, eos_id);
+
+    FILE* of = fopen(out_p, "wb");
+    LLM_CHECK(of != nullptr, "failed to open gen out");
+    LLM_FWRITE(h_out, sizeof(int), (size_t)B * max_new, of);
+    fclose(of);
+
+    free(h_prompts); free(h_pstarts); free(h_out);
+    gen.free_all(); m.free_all(); be.destroy();
+}
+
+int main(int argc, char** argv) {
+    LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad ...");
+    if (strcmp(argv[1], "lora_parity") == 0) {
+        LLM_CHECK(argc >= 10, "lora_parity args");
+        cmd_lora_parity(argv[2], argv[3], argv[4], argv[5], argv[6], atoi(argv[7]), atoi(argv[8]), (float)atof(argv[9]));
+    } else if (strcmp(argv[1], "grpo_parity") == 0) {
+        LLM_CHECK(argc >= 7, "grpo_parity args");
+        cmd_grpo_parity(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    } else if (strcmp(argv[1], "optim_test") == 0) {
+        LLM_CHECK(argc >= 4, "optim_test args");
+        cmd_optim_test(argv[2], argv[3]);
+    } else if (strcmp(argv[1], "gen_leftpad") == 0) {
+        LLM_CHECK(argc >= 9, "gen_leftpad args");
+        cmd_gen_leftpad(argv[2], argv[3], argv[4], atoi(argv[5]), (float)atof(argv[6]),
+            (uint64_t)strtoull(argv[7], nullptr, 10), atoi(argv[8]), argc >= 10 ? argv[9] : "auto");
+    } else {
+        LLM_CHECK(false, "unknown subcommand");
+    }
+    return 0;
+}

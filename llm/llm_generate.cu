@@ -4,8 +4,26 @@
 
 // Phase 3: High-Speed Autoregressive Generation
 // - Parallel Prompt Prefill populating per-layer KV cache (L, 2, B, nkv, T_max, d)
-// - Batched KV-cached decode with 4-warp Split-K FlashDecoding (supports d=64/128, any GQA group)
-// - Greedy + Temperature/Top-K sampling with exact logprob output (directly reused by Phase 4 GRPO!)
+//   with full left-padding mask support (variable-length batched prompts!)
+// - Batched KV-cached decode with 4-warp Split-K FlashDecoding (supports d<=128, any GQA group)
+// - Greedy + exact 1-pass Temperature Gumbel-Max sampling + EOS early stopping
+
+__global__ void llm_build_leftpad_masks_kernel(int* __restrict__ doc_ids,
+        int* __restrict__ pos_ids, const int* __restrict__ prompt_starts,
+        int B, int P_len) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B * P_len) return;
+    int t = (int)(idx % P_len);
+    int b = (int)(idx / P_len);
+    int ps = prompt_starts ? prompt_starts[b] : 0;
+    if (t < ps) {
+        doc_ids[idx] = -1;
+        pos_ids[idx] = 0;
+    } else {
+        doc_ids[idx] = 0;
+        pos_ids[idx] = t - ps;
+    }
+}
 
 // Copy prefill K, V (B, nkv, P_len, d) into KV cache slots [0..P_len-1] of layer l (stride T_max).
 __global__ void llm_kv_store_prefill_kernel(
@@ -26,15 +44,16 @@ __global__ void llm_kv_store_prefill_kernel(
     v_cache[dst] = V_src[idx];
 }
 
-// Single-token decode QKV prep: bias + optional QK-Norm(gamma) + split-half RoPE at position `pos`,
-// writing Q_cur (B, nh, d) and appending K/V into k_cache/v_cache at slot `pos`.
+// Single-token decode QKV prep: bias + optional QK-Norm(gamma) + split-half RoPE at effective position
+// `pos - prompt_starts[b]`, writing Q_cur (B, nh, d) and appending K/V into k_cache/v_cache at slot `pos`.
 __global__ void llm_decode_qkv_append_kernel(
         llm_t* __restrict__ Q_cur,
         llm_t* __restrict__ k_cache, llm_t* __restrict__ v_cache,
         const llm_t* __restrict__ qkv, const llm_t* __restrict__ b_qkv,
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
+        const float* __restrict__ rope_inv_freq, const int* __restrict__ prompt_starts,
         int B, int nh, int nkv, int T_max, int d,
-        float rope_theta, float rms_eps, int pos) {
+        float rms_eps, int pos) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp_id >= B * nh) return;
@@ -74,9 +93,10 @@ __global__ void llm_decode_qkv_append_kernel(
         if (do_kv) rk = rsqrtf(llm_warp_sum(ss_k) / (float)d + rms_eps);
     }
 
-    float neg_2ln_theta = -2.0f * logf(rope_theta) / (float)d;
+    int ps = prompt_starts ? prompt_starts[b] : 0;
+    float pos_eff = (float)(pos > ps ? (pos - ps) : 0);
     for (int p = lane; p < half; p += 32) {
-        float ang = (float)pos * __expf(neg_2ln_theta * (float)p);
+        float ang = pos_eff * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
@@ -116,6 +136,7 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
         const llm_t* __restrict__ Q_cur,     // (B, nh, d)
         const llm_t* __restrict__ k_cache,   // (B, nkv, T_max, d)
         const llm_t* __restrict__ v_cache,   // (B, nkv, T_max, d)
+        const int* __restrict__ prompt_starts, // (B,) optional left-pad offset
         int B, int nh, int nkv, int T_max, int d, int pos, int S) {
     constexpr int WARPS = 4;
     __shared__ float s_m[WARPS];
@@ -144,10 +165,12 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
         acc[c] = 0.0f;
     }
 
-    int total_k = pos + 1;
+    int k_min = prompt_starts ? prompt_starts[b] : 0;
+    if (k_min > pos) k_min = pos;
+    int total_k = (pos + 1) - k_min;
     int chunk = (total_k + S - 1) / S;
-    int k_beg = split_id * chunk;
-    int k_end = min(total_k, k_beg + chunk);
+    int k_beg = k_min + split_id * chunk;
+    int k_end = min(pos + 1, k_beg + chunk);
 
     float scale_log2 = rsqrtf((float)d) * LLM_LOG2E;
     float m = -1e30f;
@@ -326,7 +349,9 @@ __global__ void llm_sample_logits_kernel(
         float best_g = -1e30f;
         int best_v = 0;
         curandStatePhilox4_32_10_t rng;
-        curand_init(seed, (uint64_t)b * 65537ULL + (uint64_t)step * 1024ULL + threadIdx.x, 0, &rng);
+        // Collision-free unique Philox subsequence per (b, step, threadIdx.x) for any max_new & B!
+        uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
+        curand_init(seed, rng_seq, 0, &rng);
         for (int v = threadIdx.x; v < V; v += blockDim.x) {
             float u = curand_uniform(&rng); // (0, 1]
             u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
@@ -409,7 +434,9 @@ struct LLMGenerator {
     llm_t* pf_fpre = nullptr;   // (max_B * max_T, 2*F)
     llm_t* pf_fact = nullptr;   // (max_B * max_T, F)
     llm_t* pf_tmph = nullptr;   // (max_B * max_T, H)
-    llm_t* pf_lora_tmp = nullptr; // (max_B * max_T, r)
+    llm_t* pf_lora_tmp = nullptr; // (max_B * max_T, 3*r)
+    int*   pf_doc_ids = nullptr;  // (max_B * max_T,)
+    int*   pf_pos_ids = nullptr;  // (max_B * max_T,)
 
     bool use_flash = false;
 
@@ -419,6 +446,7 @@ struct LLMGenerator {
         max_T = T_max;
         int pf_T = (prefill_max_T > 0) ? prefill_max_T : T_max;
         const auto& c = m->cfg;
+        LLM_CHECK(c.head_dim <= 128, "LLMGenerator FlashDecoding currently supports head_dim <= 128");
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
@@ -459,6 +487,8 @@ struct LLMGenerator {
         alloc.reg(&pf_fpre, N_pf * 2 * F);
         alloc.reg(&pf_fact, N_pf * F);
         alloc.reg(&pf_tmph, N_pf * H);
+        alloc.reg(&pf_doc_ids, N_pf);
+        alloc.reg(&pf_pos_ids, N_pf);
         if (m->lora_cfg.enabled()) {
             alloc.reg(&pf_lora_tmp, N_pf * 3 * m->lora_cfg.rank);
         }
@@ -475,7 +505,9 @@ struct LLMGenerator {
     }
 
     // Parallel prompt prefill: tokens_d (B, P_len) -> fills kv_cache[.., 0..P_len-1] and computes logits (B, V) at P_len-1.
-    void prefill(const int* tokens_d, int B, int P_len, cudaStream_t stream) {
+    // Supports left-padded variable-length prompts via optional prompt_starts_d (B,).
+    void prefill(const int* tokens_d, int B, int P_len, cudaStream_t stream,
+            const int* prompt_starts_d = nullptr) {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
@@ -485,6 +517,15 @@ struct LLMGenerator {
         float scale = 1.0f / sqrtf((float)d);
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+
+        const int* doc_ptr = nullptr;
+        const int* pos_ptr = nullptr;
+        if (prompt_starts_d != nullptr) {
+            llm_build_leftpad_masks_kernel<<<llm_grid(N), LLM_BLOCK_SIZE, 0, stream>>>(
+                pf_doc_ids, pf_pos_ids, prompt_starts_d, B, P_len);
+            doc_ptr = pf_doc_ids;
+            pos_ptr = pf_pos_ids;
+        }
 
         llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
             pf_x, m->embed, tokens_d, N, H);
@@ -501,13 +542,13 @@ struct LLMGenerator {
             }
             llm_qkv_prep_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
                 pf_Q, pf_K, pf_V, nullptr, nullptr, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
-                B, P_len, nh, nkv, d, c.rope_theta, c.rms_norm_eps, 0);
+                m->rope_inv_freq, pos_ptr, B, P_len, nh, nkv, d, c.rms_norm_eps, 0);
             llm_kv_store_prefill_kernel<<<llm_grid((long)B * nkv * P_len * d), LLM_BLOCK_SIZE, 0, stream>>>(
                 k_layer, v_layer, pf_K, pf_V, B, nkv, P_len, max_T, d);
 
 #if !defined(LLM_PRECISION_FLOAT)
             if (use_flash) {
-                launch_llm_flash_fwd(pf_o, pf_lse, pf_Q, pf_K, pf_V, B, nh, nkv, P_len, d, scale, stream);
+                launch_llm_flash_fwd(pf_o, pf_lse, pf_Q, pf_K, pf_V, doc_ptr, B, nh, nkv, P_len, d, scale, stream);
             } else
 #endif
             {
@@ -521,7 +562,7 @@ struct LLMGenerator {
                         BKV, stream, scale, 0.0f);
                 }
                 llm_causal_softmax_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
-                    pf_P, pf_P, B, nh, P_len);
+                    pf_P, pf_P, doc_ptr, B, nh, P_len);
                 for (int g = 0; g < group; g++) {
                     m->be->gemm_strided_batched(false, false, P_len, d, P_len,
                         pf_P + (long)g * s_tt, (long long)group * s_tt,
@@ -553,7 +594,8 @@ struct LLMGenerator {
     }
 
     // Single-token decode step at position `pos`: cur_tokens_d (B,) -> appends KV at `pos` & writes logits (B, V).
-    void decode_step(const int* cur_tokens_d, int B, int pos, cudaStream_t stream) {
+    void decode_step(const int* cur_tokens_d, int B, int pos, cudaStream_t stream,
+            const int* prompt_starts_d = nullptr) {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
@@ -580,14 +622,14 @@ struct LLMGenerator {
             }
             llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
                 Q_cur, k_layer, v_layer, qkv, w.b_qkv, w.q_norm, w.k_norm,
-                B, nh, nkv, max_T, d, c.rope_theta, c.rms_norm_eps, pos);
+                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps, pos);
 
             if (d <= 64) {
                 llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, B, nh, nkv, max_T, d, pos, S);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S);
             } else {
                 llm_flash_decode_kernel<4><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, B, nh, nkv, max_T, d, pos, S);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S);
             }
             if (S > 1) {
                 llm_flash_decode_merge_kernel<<<B * nh, d, 0, stream>>>(
@@ -612,50 +654,83 @@ struct LLMGenerator {
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
-    // Generate `max_new` tokens for a batch of prompts (B, P_len) on host -> writes out_tokens (B, max_new)
-    // and optional out_logprobs (B, max_new). Returns decode time in seconds.
+    // Generate up to `max_new` tokens for a batch of prompts (B, P_len) on host.
+    // Supports optional left-padding (`h_prompt_starts`) and EOS early stopping (`eos_token_id >= 0`).
+    // Returns decode time in seconds.
     double generate_batch(const int* h_prompts, int B, int P_len, int max_new,
-            float temperature, uint64_t seed, int* h_out_tokens, float* h_out_logprobs = nullptr) {
-        assert(B <= max_B && P_len + max_new <= max_T);
+            float temperature, uint64_t seed, int* h_out_tokens, float* h_out_logprobs = nullptr,
+            const int* h_prompt_starts = nullptr, int eos_token_id = -1) {
+        LLM_CHECK(B <= max_B && P_len + max_new <= max_T, "generate_batch exceeds generator max_B / max_T");
         int* d_prompt = nullptr;
         int* d_cur = nullptr;
+        int* d_pstarts = nullptr;
         float* d_lp = nullptr;
         LLM_CUDA_CHECK(cudaMalloc(&d_prompt, (size_t)B * P_len * sizeof(int)));
         LLM_CUDA_CHECK(cudaMalloc(&d_cur, (size_t)B * sizeof(int)));
+        if (h_prompt_starts) {
+            LLM_CUDA_CHECK(cudaMalloc(&d_pstarts, (size_t)B * sizeof(int)));
+            LLM_CUDA_CHECK(cudaMemcpy(d_pstarts, h_prompt_starts, (size_t)B * sizeof(int), cudaMemcpyHostToDevice));
+        }
         if (h_out_logprobs) LLM_CUDA_CHECK(cudaMalloc(&d_lp, (size_t)B * sizeof(float)));
         LLM_CUDA_CHECK(cudaMemcpy(d_prompt, h_prompts, (size_t)B * P_len * sizeof(int), cudaMemcpyHostToDevice));
 
         int* h_step_tok = (int*)malloc((size_t)B * sizeof(int));
         float* h_step_lp = h_out_logprobs ? (float*)malloc((size_t)B * sizeof(float)) : nullptr;
+        unsigned char* finished = (unsigned char*)calloc((size_t)B, 1);
 
-        prefill(d_prompt, B, P_len, 0);
+        prefill(d_prompt, B, P_len, 0, d_pstarts);
         llm_sample_logits_kernel<<<B, 256, 0, 0>>>(d_cur, d_lp, logits, B, m->cfg.vocab_size, temperature, seed, 0);
         LLM_CUDA_CHECK(cudaMemcpy(h_step_tok, d_cur, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
         if (h_out_logprobs) LLM_CUDA_CHECK(cudaMemcpy(h_step_lp, d_lp, (size_t)B * sizeof(float), cudaMemcpyDeviceToHost));
+        int done_count = 0;
         for (int b = 0; b < B; b++) {
             h_out_tokens[b * max_new + 0] = h_step_tok[b];
             if (h_out_logprobs) h_out_logprobs[b * max_new + 0] = h_step_lp[b];
+            if (eos_token_id >= 0 && h_step_tok[b] == eos_token_id) {
+                finished[b] = 1;
+                done_count++;
+            }
         }
 
         LLM_CUDA_CHECK(cudaDeviceSynchronize());
         double t0 = llm_wall_time();
         for (int step = 1; step < max_new; step++) {
-            decode_step(d_cur, B, P_len + step - 1, 0);
+            if (eos_token_id >= 0 && done_count == B) {
+                for (int s = step; s < max_new; s++) {
+                    for (int b = 0; b < B; b++) {
+                        h_out_tokens[b * max_new + s] = eos_token_id;
+                        if (h_out_logprobs) h_out_logprobs[b * max_new + s] = 0.0f;
+                    }
+                }
+                break;
+            }
+            decode_step(d_cur, B, P_len + step - 1, 0, d_pstarts);
             llm_sample_logits_kernel<<<B, 256, 0, 0>>>(d_cur, d_lp, logits, B, m->cfg.vocab_size, temperature, seed, step);
             LLM_CUDA_CHECK(cudaMemcpy(h_step_tok, d_cur, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
             if (h_out_logprobs) LLM_CUDA_CHECK(cudaMemcpy(h_step_lp, d_lp, (size_t)B * sizeof(float), cudaMemcpyDeviceToHost));
             for (int b = 0; b < B; b++) {
-                h_out_tokens[b * max_new + step] = h_step_tok[b];
-                if (h_out_logprobs) h_out_logprobs[b * max_new + step] = h_step_lp[b];
+                if (finished[b]) {
+                    h_out_tokens[b * max_new + step] = eos_token_id;
+                    if (h_out_logprobs) h_out_logprobs[b * max_new + step] = 0.0f;
+                } else {
+                    h_out_tokens[b * max_new + step] = h_step_tok[b];
+                    if (h_out_logprobs) h_out_logprobs[b * max_new + step] = h_step_lp[b];
+                    if (eos_token_id >= 0 && h_step_tok[b] == eos_token_id) {
+                        finished[b] = 1;
+                        done_count++;
+                    }
+                }
             }
         }
         LLM_CUDA_CHECK(cudaDeviceSynchronize());
         double dt = llm_wall_time() - t0;
 
+        free(finished);
         free(h_step_tok);
         free(h_step_lp);
         cudaFree(d_prompt);
         cudaFree(d_cur);
+        if (d_pstarts) cudaFree(d_pstarts);
         if (d_lp) cudaFree(d_lp);
         return dt;
     }

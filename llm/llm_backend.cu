@@ -175,28 +175,34 @@ struct LLMBackend {
         gemm(false, false, M, In, Out, dY, W, dX, stream, alpha, beta);
     }
 
-    // dW (Out, In) = dY^T (Out, M) @ X (M, In)
-    void linear_bwd_dw(const llm_t* dY, const llm_t* X, llm_t* dW,
-            int M, int Out, int In, cudaStream_t stream,
-            float alpha = 1.0f, float beta = 1.0f) const {
-        gemm(true, false, Out, In, M, dY, X, dW, stream, alpha, beta);
-    }
-
-    // Fork dw_stream to wait on main_stream's current point (works both eagerly & inside CUDA Graphs!)
-    void dw_fork(cudaStream_t main_stream) const {
-        if (!overlap_dw) return;
-        LLM_CUDA_CHECK(cudaEventRecord(ev_dw_start, main_stream));
-        LLM_CUDA_CHECK(cudaStreamWaitEvent(dw_stream, ev_dw_start, 0));
-    }
-
-    // Row-major gemm_ex on dedicated cublas_dw + dw_stream (for concurrent LoRA & full dW overlap!)
-    void gemm_ex_dw(bool trans_a, bool trans_b, int M, int N, int K,
+    // Row-major GEMM with FP32 output C (exact FP32 gradient accumulation for BF16/FP32 inputs!).
+    void gemm_ex_f32out(bool trans_a, bool trans_b, int M, int N, int K,
             const llm_t* A, int lda_rm, const llm_t* B, int ldb_rm,
-            llm_t* C, int ldc_rm,
+            float* C, int ldc_rm,
+            cudaStream_t stream, float alpha = 1.0f, float beta = 0.0f) const {
+        if (M == 0 || N == 0 || K == 0) return;
+        cublasOperation_t op_b = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_a = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+        LLM_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        LLM_CUBLAS_CHECK(cublasGemmEx(
+            cublas, op_b, op_a,
+            N, M, K,
+            &alpha,
+            B, LLM_CUDA_DTYPE, ldb_rm,
+            A, LLM_CUDA_DTYPE, lda_rm,
+            &beta,
+            C, CUDA_R_32F, ldc_rm,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    // Row-major gemm_ex on dedicated cublas_dw + dw_stream with FP32 output C (concurrent FP32 dW!).
+    void gemm_ex_dw_f32out(bool trans_a, bool trans_b, int M, int N, int K,
+            const llm_t* A, int lda_rm, const llm_t* B, int ldb_rm,
+            float* C, int ldc_rm,
             cudaStream_t main_stream, float alpha = 1.0f, float beta = 0.0f) const {
         if (M == 0 || N == 0 || K == 0) return;
         if (!overlap_dw) {
-            gemm_ex(trans_a, trans_b, M, N, K, A, lda_rm, B, ldb_rm, C, ldc_rm, main_stream, alpha, beta);
+            gemm_ex_f32out(trans_a, trans_b, M, N, K, A, lda_rm, B, ldb_rm, C, ldc_rm, main_stream, alpha, beta);
             return;
         }
         cublasOperation_t op_b = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -208,30 +214,34 @@ struct LLMBackend {
             B, LLM_CUDA_DTYPE, ldb_rm,
             A, LLM_CUDA_DTYPE, lda_rm,
             &beta,
-            C, LLM_CUDA_DTYPE, ldc_rm,
+            C, CUDA_R_32F, ldc_rm,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    // Side-stream async dW overlap (waits on main stream event, runs dW on dedicated cublas_dw + dw_stream)
-    void linear_bwd_dw_async(const llm_t* dY, const llm_t* X, llm_t* dW,
+    // dW (Out, In, FP32) = dY^T (Out, M) @ X (M, In)
+    void linear_bwd_dw(const llm_t* dY, const llm_t* X, float* dW,
+            int M, int Out, int In, cudaStream_t stream,
+            float alpha = 1.0f, float beta = 1.0f) const {
+        gemm_ex_f32out(true, false, Out, In, M, dY, Out, X, In, dW, In, stream, alpha, beta);
+    }
+
+    // Fork dw_stream to wait on main_stream's current point (works both eagerly & inside CUDA Graphs!)
+    void dw_fork(cudaStream_t main_stream) const {
+        if (!overlap_dw) return;
+        LLM_CUDA_CHECK(cudaEventRecord(ev_dw_start, main_stream));
+        LLM_CUDA_CHECK(cudaStreamWaitEvent(dw_stream, ev_dw_start, 0));
+    }
+
+    // Side-stream async FP32 dW overlap (waits on main stream event, runs dW on dedicated cublas_dw + dw_stream)
+    void linear_bwd_dw_async(const llm_t* dY, const llm_t* X, float* dW,
             int M, int Out, int In, cudaStream_t main_stream,
             float alpha = 1.0f, float beta = 1.0f) const {
         if (!overlap_dw) {
             linear_bwd_dw(dY, X, dW, M, Out, In, main_stream, alpha, beta);
             return;
         }
-        LLM_CUDA_CHECK(cudaEventRecord(ev_dw_start, main_stream));
-        LLM_CUDA_CHECK(cudaStreamWaitEvent(dw_stream, ev_dw_start, 0));
-        if (M == 0 || Out == 0 || In == 0) return;
-        LLM_CUBLAS_CHECK(cublasGemmEx(
-            cublas_dw, CUBLAS_OP_N, CUBLAS_OP_T,
-            In, Out, M,
-            &alpha,
-            X, LLM_CUDA_DTYPE, In,
-            dY, LLM_CUDA_DTYPE, Out,
-            &beta,
-            dW, LLM_CUDA_DTYPE, In,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        dw_fork(main_stream);
+        gemm_ex_dw_f32out(true, false, Out, In, M, dY, Out, X, In, dW, In, main_stream, alpha, beta);
     }
 
     void dw_join(cudaStream_t main_stream) const {

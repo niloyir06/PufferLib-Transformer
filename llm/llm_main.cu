@@ -17,7 +17,7 @@ static void run_generate_cli(const char* model_path, const char* tokens_csv,
         if (!c) break;
         p = c + 1;
     }
-    assert(P_len > 0);
+    LLM_CHECK(P_len > 0, "empty --tokens list");
 
     LLMBackend be;
     be.init(backend_name, 0, true);
@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
     const char* mode = argv[1];
     const char* model_path = "";
     const char* data_path = "";
+    const char* eval_data_path = "";
     const char* out_path = "";
     const char* tokens_csv = "";
     int max_new = 32;
@@ -177,6 +178,7 @@ int main(int argc, char** argv) {
         const char* v = nullptr;
         if (match_arg(argv[i], "--model=", &v)) model_path = v;
         else if (match_arg(argv[i], "--data=", &v)) data_path = v;
+        else if (match_arg(argv[i], "--eval-data=", &v)) eval_data_path = v;
         else if (match_arg(argv[i], "--out=", &v)) out_path = v;
         else if (match_arg(argv[i], "--tokens=", &v)) tokens_csv = v;
         else if (match_arg(argv[i], "--max-new=", &v)) { max_new = atoi(v); gc.max_new = max_new; }
@@ -191,6 +193,10 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--accum=", &v)) tc.grad_accum_steps = atoi(v);
         else if (match_arg(argv[i], "--steps=", &v)) tc.total_steps = atoi(v);
         else if (match_arg(argv[i], "--warmup=", &v)) tc.warmup_steps = atoi(v);
+        else if (match_arg(argv[i], "--seed=", &v)) tc.seed = atoi(v);
+        else if (match_arg(argv[i], "--shuffle=", &v)) tc.shuffle = atoi(v);
+        else if (match_arg(argv[i], "--save-interval=", &v)) tc.save_interval = atoi(v);
+        else if (match_arg(argv[i], "--eval-interval=", &v)) tc.eval_interval = atoi(v);
         else if (match_arg(argv[i], "--log-interval=", &v)) tc.log_interval = atoi(v);
         else if (match_arg(argv[i], "--lr=", &v)) tc.lr = (float)atof(v);
         else if (match_arg(argv[i], "--wd=", &v)) tc.weight_decay = (float)atof(v);
@@ -210,16 +216,16 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(mode, "sft") == 0) {
-        assert(model_path[0] && data_path[0]);
-        run_sft(model_path, data_path, out_path, tc, lc);
+        LLM_CHECK(model_path[0] && data_path[0], "sft requires --model and --data");
+        run_sft(model_path, data_path, out_path, tc, lc, eval_data_path);
     } else if (strcmp(mode, "bench") == 0) {
-        assert(model_path[0]);
+        LLM_CHECK(model_path[0], "bench requires --model");
         run_bench(model_path, tc, lc);
     } else if (strcmp(mode, "generate") == 0) {
-        assert(model_path[0] && tokens_csv[0]);
+        LLM_CHECK(model_path[0] && tokens_csv[0], "generate requires --model and --tokens");
         run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, (uint64_t)tc.seed, tc.backend);
     } else if (strcmp(mode, "grpo") == 0) {
-        assert(model_path[0] && data_path[0]);
+        LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
         run_grpo(model_path, data_path, out_path, tc, lc, gc);
     } else {
         fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo)\n", mode);

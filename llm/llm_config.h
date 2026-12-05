@@ -40,8 +40,34 @@ static constexpr cudaDataType_t LLM_CUDA_DTYPE = CUDA_R_16BF;
     } \
 } while (0)
 
+#define LLM_CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "LLM check failed %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        exit(1); \
+    } \
+} while (0)
+
+#define LLM_FREAD(ptr, sz, cnt, fp) do { \
+    size_t _got = fread((ptr), (sz), (cnt), (fp)); \
+    if (_got != (size_t)(cnt)) { \
+        fprintf(stderr, "LLM fread failed %s:%d: expected %zu items, got %zu\n", \
+            __FILE__, __LINE__, (size_t)(cnt), _got); \
+        exit(1); \
+    } \
+} while (0)
+
+#define LLM_FWRITE(ptr, sz, cnt, fp) do { \
+    size_t _put = fwrite((ptr), (sz), (cnt), (fp)); \
+    if (_put != (size_t)(cnt)) { \
+        fprintf(stderr, "LLM fwrite failed %s:%d: expected %zu items, got %zu\n", \
+            __FILE__, __LINE__, (size_t)(cnt), _put); \
+        exit(1); \
+    } \
+} while (0)
+
 static constexpr uint32_t PUFLLM_MAGIC = 0x4D4C4650u; // "PFLM"
-static constexpr uint32_t PUFLLM_VERSION = 1u;
+static constexpr uint32_t PUFLLM_VERSION_V1 = 1u;
+static constexpr uint32_t PUFLLM_VERSION = 2u;        // v2 stores exact float32 inv_freq[head_dim/2] after header
 
 struct LLMModelConfig {
     int32_t vocab_size;
@@ -102,8 +128,10 @@ struct LLMTrainConfig {
     int   use_cudagraphs = 1;
     int   gpus = 1;
     int   seed = 73;
+    int   shuffle = 1;
     int   log_interval = 10;
     int   save_interval = 0;
+    int   eval_interval = 0;
     float lr = 2e-4f;
     float min_lr_ratio = 0.1f;
     float weight_decay = 0.01f;
@@ -111,7 +139,7 @@ struct LLMTrainConfig {
     float beta2 = 0.95f;
     float eps = 1e-8f;
     float max_grad_norm = 1.0f;
-    float muon_lr = 0.02f;
+    float muon_lr = 1e-3f;
     float muon_momentum = 0.95f;
     char  backend[32] = "auto";
 };

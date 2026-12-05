@@ -401,7 +401,8 @@ __global__ void llm_qkv_prep_fwd_kernel(
         float* __restrict__ inv_rms_q, float* __restrict__ inv_rms_k,
         const llm_t* __restrict__ qkv, const llm_t* __restrict__ b_qkv,
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
-        int B, int T, int nh, int nkv, int d, float rope_theta, float rms_eps, int pos_offset) {
+        const float* __restrict__ rope_inv_freq, const int* __restrict__ pos_ids,
+        int B, int T, int nh, int nkv, int d, float rms_eps, int pos_offset) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int total_heads = B * nh * T;
@@ -450,11 +451,11 @@ __global__ void llm_qkv_prep_fwd_kernel(
         }
     }
 
-    float neg_2ln_theta = -2.0f * logf(rope_theta) / (float)d;
-    float pos = (float)(pos_offset + t);
+    int pos_i = pos_ids ? pos_ids[bt] : (pos_offset + t);
+    float pos = (float)(pos_i > 0 ? pos_i : 0);
 
     for (int p = lane; p < half; p += 32) {
-        float ang = pos * __expf(neg_2ln_theta * (float)p);
+        float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
@@ -493,7 +494,8 @@ __global__ void llm_qkv_prep_bwd_kernel(
         const llm_t* __restrict__ qkv, const llm_t* __restrict__ b_qkv,
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
         const float* __restrict__ inv_rms_q, const float* __restrict__ inv_rms_k,
-        int B, int T, int nh, int nkv, int d, float rope_theta, int pos_offset) {
+        const float* __restrict__ rope_inv_freq, const int* __restrict__ pos_ids,
+        int B, int T, int nh, int nkv, int d, int pos_offset) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int total_heads = B * nh * T;
@@ -524,13 +526,13 @@ __global__ void llm_qkv_prep_bwd_kernel(
     llm_t* dk_dst = d_qkv + (long)bt * qkv_dim + q_dim + (long)h * d;
     llm_t* dv_dst = dk_dst + kv_dim;
 
-    float neg_2ln_theta = -2.0f * logf(rope_theta) / (float)d;
-    float pos = (float)(pos_offset + t);
+    int pos_i = pos_ids ? pos_ids[bt] : (pos_offset + t);
+    float pos = (float)(pos_i > 0 ? pos_i : 0);
 
     if (q_norm_w == nullptr) {
         // Fast path: no QK-Norm (Llama-3, Qwen2.5, SmolLM2)
         for (int p = lane; p < half; p += 32) {
-            float ang = pos * __expf(neg_2ln_theta * (float)p);
+            float ang = pos * rope_inv_freq[p];
             float sn, cs;
             __sincosf(ang, &sn, &cs);
 
@@ -558,7 +560,7 @@ __global__ void llm_qkv_prep_bwd_kernel(
 
     float dot_q = 0.0f, dot_k = 0.0f;
     for (int p = lane; p < half; p += 32) {
-        float ang = pos * __expf(neg_2ln_theta * (float)p);
+        float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
@@ -596,7 +598,7 @@ __global__ void llm_qkv_prep_bwd_kernel(
     }
 
     for (int p = lane; p < half; p += 32) {
-        float ang = pos * __expf(neg_2ln_theta * (float)p);
+        float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
@@ -644,45 +646,74 @@ __global__ void llm_bias_bwd_kernel(float* __restrict__ d_bias_f32,
 // ============================================================================
 
 __global__ void llm_causal_softmax_fwd_kernel(llm_t* __restrict__ P,
-        const llm_t* __restrict__ S, int B, int nh, int T) {
+        const llm_t* __restrict__ S, const int* __restrict__ doc_ids,
+        int B, int nh, int T) {
     int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (row >= B * nh * T) return;
     int q = row % T;
+    int b = row / (nh * T);
     const llm_t* sr = S + (long)row * T;
     llm_t* pr = P + (long)row * T;
+    const int* db = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dq = db ? db[q] : 0;
+
+    if (dq < 0) {
+        llm_t z = llm_from_f32(0.0f);
+        for (int k = lane; k < T; k += 32) pr[k] = z;
+        return;
+    }
 
     float m = -1e30f;
-    for (int k = lane; k <= q; k += 32) m = fmaxf(m, llm_to_f32(sr[k]));
+    for (int k = lane; k <= q; k += 32) {
+        if (!db || db[k] == dq) m = fmaxf(m, llm_to_f32(sr[k]));
+    }
     m = llm_warp_max(m);
 
     float sum = 0.0f;
-    for (int k = lane; k <= q; k += 32) sum += __expf(llm_to_f32(sr[k]) - m);
-    float inv_sum = 1.0f / llm_warp_sum(sum);
+    for (int k = lane; k <= q; k += 32) {
+        if (!db || db[k] == dq) sum += __expf(llm_to_f32(sr[k]) - m);
+    }
+    float total_sum = llm_warp_sum(sum);
+    float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
 
     for (int k = lane; k < T; k += 32) {
-        pr[k] = (k <= q) ? llm_from_f32(__expf(llm_to_f32(sr[k]) - m) * inv_sum) : llm_from_f32(0.0f);
+        bool ok = (k <= q) && (!db || db[k] == dq);
+        pr[k] = ok ? llm_from_f32(__expf(llm_to_f32(sr[k]) - m) * inv_sum) : llm_from_f32(0.0f);
     }
 }
 
 __global__ void llm_causal_softmax_bwd_kernel(llm_t* __restrict__ dS,
         const llm_t* __restrict__ P, const llm_t* __restrict__ dP,
+        const int* __restrict__ doc_ids,
         int B, int nh, int T, float scale) {
     int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (row >= B * nh * T) return;
     int q = row % T;
+    int b = row / (nh * T);
     const llm_t* pr = P + (long)row * T;
     const llm_t* dpr = dP + (long)row * T;
     llm_t* dsr = dS + (long)row * T;
+    const int* db = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dq = db ? db[q] : 0;
+
+    if (dq < 0) {
+        llm_t z = llm_from_f32(0.0f);
+        for (int k = lane; k < T; k += 32) dsr[k] = z;
+        return;
+    }
 
     float dot = 0.0f;
-    for (int k = lane; k <= q; k += 32) dot += llm_to_f32(pr[k]) * llm_to_f32(dpr[k]);
+    for (int k = lane; k <= q; k += 32) {
+        if (!db || db[k] == dq) dot += llm_to_f32(pr[k]) * llm_to_f32(dpr[k]);
+    }
     dot = llm_warp_sum(dot);
 
     for (int k = lane; k < T; k += 32) {
-        dsr[k] = (k <= q) ? llm_from_f32(scale * llm_to_f32(pr[k]) * (llm_to_f32(dpr[k]) - dot))
-                          : llm_from_f32(0.0f);
+        bool ok = (k <= q) && (!db || db[k] == dq);
+        dsr[k] = ok ? llm_from_f32(scale * llm_to_f32(pr[k]) * (llm_to_f32(dpr[k]) - dot))
+                    : llm_from_f32(0.0f);
     }
 }
 
@@ -795,6 +826,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
         const __nv_bfloat16* __restrict__ Q,
         const __nv_bfloat16* __restrict__ K,
         const __nv_bfloat16* __restrict__ V,
+        const int* __restrict__ doc_ids,
         int B, int nh, int nkv, int T, int d, float scale) {
     constexpr int NK = D_PAD / 16;
     constexpr int NCOLS = D_PAD / 8;
@@ -803,6 +835,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
 
     __shared__ __nv_bfloat16 s_K[16 * S_LD];
     __shared__ __nv_bfloat16 s_V[16 * S_LD];
+    __shared__ int s_doc[16];
 
     int n_tiles = (T + 15) >> 4;
     int n_qgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -842,6 +875,9 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
     int q0 = q_start + r0;
     int q8 = q_start + r8;
     int q_end = min(q_start + 15, T - 1);
+    const int* doc_b = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dq0 = (q0 < T) ? (doc_b ? doc_b[q0] : 0) : -1;
+    int dq8 = (q8 < T) ? (doc_b ? doc_b[q8] : 0) : -1;
 
     float o_acc[NCOLS][4];
     #pragma unroll
@@ -865,6 +901,10 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
             *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
             *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
         }
+        if (tid < 16) {
+            int ki = k_start + tid;
+            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
+        }
         __syncthreads();
 
         if (q_active && k_start <= q_end) {
@@ -886,14 +926,15 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
             }
 
             int kc0 = k_start + c0, kc1 = kc0 + 1, kc8 = kc0 + 8, kc9 = kc0 + 9;
-            bool ok00 = (kc0 <= q0) && (q0 < T);
-            bool ok01 = (kc1 <= q0) && (q0 < T);
-            bool ok10 = (kc8 <= q0) && (q0 < T);
-            bool ok11 = (kc9 <= q0) && (q0 < T);
-            bool ok02 = (kc0 <= q8) && (q8 < T);
-            bool ok03 = (kc1 <= q8) && (q8 < T);
-            bool ok12 = (kc8 <= q8) && (q8 < T);
-            bool ok13 = (kc9 <= q8) && (q8 < T);
+            int dk0 = s_doc[c0], dk1 = s_doc[c0 + 1], dk8 = s_doc[c0 + 8], dk9 = s_doc[c0 + 9];
+            bool ok00 = (kc0 <= q0) && (dq0 >= 0) && (dk0 == dq0);
+            bool ok01 = (kc1 <= q0) && (dq0 >= 0) && (dk1 == dq0);
+            bool ok10 = (kc8 <= q0) && (dq0 >= 0) && (dk8 == dq0);
+            bool ok11 = (kc9 <= q0) && (dq0 >= 0) && (dk9 == dq0);
+            bool ok02 = (kc0 <= q8) && (dq8 >= 0) && (dk0 == dq8);
+            bool ok03 = (kc1 <= q8) && (dq8 >= 0) && (dk1 == dq8);
+            bool ok12 = (kc8 <= q8) && (dq8 >= 0) && (dk8 == dq8);
+            bool ok13 = (kc9 <= q8) && (dq8 >= 0) && (dk9 == dq8);
 
             s0[0] = ok00 ? s0[0] * scale_log2 : -1e30f;
             s0[1] = ok01 ? s0[1] * scale_log2 : -1e30f;
@@ -954,8 +995,8 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
     }
 
     if (q_active) {
-        float inv0 = 1.0f / l0;
-        float inv8 = 1.0f / l8;
+        float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        float inv8 = (l8 > 0.0f) ? (1.0f / l8) : 0.0f;
         __nv_bfloat16* O_bh = o_flat + (long)b * T * q_dim + (long)h * d;
         #pragma unroll
         for (int nc = 0; nc < NCOLS; nc++) {
@@ -964,8 +1005,8 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
             llm_fa_st_f2_safe(O_bh, q_dim, q8, col, T, d, o_acc[nc][2] * inv8, o_acc[nc][3] * inv8);
         }
         if ((lane & 3) == 0) {
-            if (q0 < T) lse_out[(long)bh * T + q0] = m0 + log2f(l0);
-            if (q8 < T) lse_out[(long)bh * T + q8] = m8 + log2f(l8);
+            if (q0 < T) lse_out[(long)bh * T + q0] = (l0 > 0.0f) ? (m0 + log2f(l0)) : 0.0f;
+            if (q8 < T) lse_out[(long)bh * T + q8] = (l8 > 0.0f) ? (m8 + log2f(l8)) : 0.0f;
         }
     }
 }
@@ -982,6 +1023,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
         const __nv_bfloat16* __restrict__ do_flat,
         const float* __restrict__ lse,
         const float* __restrict__ D_in,
+        const int* __restrict__ doc_ids,
         int B, int nh, int nkv, int T, int d, float scale) {
     constexpr int NK = D_PAD / 16;
     constexpr int NCOLS = D_PAD / 8;
@@ -995,6 +1037,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
     __shared__ __nv_bfloat16 s_Vown[KV_IN_SMEM ? (WARPS * 16 * S_LD) : 1];
     __shared__ float s_lse[16];
     __shared__ float s_D[16];
+    __shared__ int s_doc[16];
 
     int n_tiles = (T + 15) >> 4;
     int n_kgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -1049,6 +1092,9 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
 
     int k0 = k_start + r0;
     int k8 = k_start + r8;
+    const int* doc_b = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dk0 = (k0 < T) ? (doc_b ? doc_b[k0] : 0) : -1;
+    int dk8 = (k8 < T) ? (doc_b ? doc_b[k8] : 0) : -1;
 
     float dk_acc[NCOLS][4], dv_acc[NCOLS][4];
     #pragma unroll
@@ -1081,6 +1127,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
                 int qi = q_start + tid;
                 s_lse[tid] = (qi < T) ? lse_bh[qi] : 0.0f;
                 s_D[tid] = (qi < T) ? D_bh[qi] : 0.0f;
+                s_doc[tid] = (qi < T) ? (doc_b ? doc_b[qi] : 0) : -1;
             }
             __syncthreads();
 
@@ -1129,14 +1176,15 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
                 float dc0 = s_D[c0], dc1 = s_D[c0 + 1];
                 float dc8 = s_D[c0 + 8], dc9 = s_D[c0 + 9];
 
-                bool ok00 = (k0 <= qc0) && (qc0 < T);
-                bool ok01 = (k0 <= qc1) && (qc1 < T);
-                bool ok10 = (k0 <= qc8) && (qc8 < T);
-                bool ok11 = (k0 <= qc9) && (qc9 < T);
-                bool ok02 = (k8 <= qc0) && (qc0 < T);
-                bool ok03 = (k8 <= qc1) && (qc1 < T);
-                bool ok12 = (k8 <= qc8) && (qc8 < T);
-                bool ok13 = (k8 <= qc9) && (qc9 < T);
+                int dqc0 = s_doc[c0], dqc1 = s_doc[c0 + 1], dqc8 = s_doc[c0 + 8], dqc9 = s_doc[c0 + 9];
+                bool ok00 = (k0 <= qc0) && (dk0 >= 0) && (dqc0 == dk0);
+                bool ok01 = (k0 <= qc1) && (dk0 >= 0) && (dqc1 == dk0);
+                bool ok10 = (k0 <= qc8) && (dk0 >= 0) && (dqc8 == dk0);
+                bool ok11 = (k0 <= qc9) && (dk0 >= 0) && (dqc9 == dk0);
+                bool ok02 = (k8 <= qc0) && (dk8 >= 0) && (dqc0 == dk8);
+                bool ok03 = (k8 <= qc1) && (dk8 >= 0) && (dqc1 == dk8);
+                bool ok12 = (k8 <= qc8) && (dk8 >= 0) && (dqc8 == dk8);
+                bool ok13 = (k8 <= qc9) && (dk8 >= 0) && (dqc9 == dk8);
 
                 float pt0[4], pt1[4], dst0[4], dst1[4];
                 pt0[0] = ok00 ? exp2f(st0[0] * scale_log2 - lc0) : 0.0f;
@@ -1202,6 +1250,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
         const __nv_bfloat16* __restrict__ do_flat,
         const float* __restrict__ lse,
         const float* __restrict__ D_in,
+        const int* __restrict__ doc_ids,
         int B, int nh, int nkv, int T, int d, float scale) {
     constexpr int NK = D_PAD / 16;
     constexpr int NCOLS = D_PAD / 8;
@@ -1213,6 +1262,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
     __shared__ __nv_bfloat16 s_V[16 * S_LD];
     __shared__ __nv_bfloat16 s_Qown[Q_IN_SMEM ? (WARPS * 16 * S_LD) : 1];
     __shared__ __nv_bfloat16 s_dOown[Q_IN_SMEM ? (WARPS * 16 * S_LD) : 1];
+    __shared__ int s_doc[16];
 
     int n_tiles = (T + 15) >> 4;
     int n_qgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -1272,6 +1322,9 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
 
     int q0 = q_start + r0;
     int q8 = q_start + r8;
+    const int* doc_b = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dq0 = (q0 < T) ? (doc_b ? doc_b[q0] : 0) : -1;
+    int dq8 = (q8 < T) ? (doc_b ? doc_b[q8] : 0) : -1;
     float lse0 = (q0 < T) ? lse_bh[q0] : 0.0f;
     float lse8 = (q8 < T) ? lse_bh[q8] : 0.0f;
     float D0 = (q0 < T) ? D_bh[q0] : 0.0f;
@@ -1297,6 +1350,10 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
             int kc = (idx % (D_PAD / 2)) * 2;
             *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
             *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
+        }
+        if (tid < 16) {
+            int ki = k_start + tid;
+            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
         }
         __syncthreads();
 
@@ -1340,14 +1397,15 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
             }
 
             int kc0 = k_start + c0, kc1 = kc0 + 1, kc8 = kc0 + 8, kc9 = kc0 + 9;
-            bool ok00 = (kc0 <= q0) && (q0 < T);
-            bool ok01 = (kc1 <= q0) && (q0 < T);
-            bool ok10 = (kc8 <= q0) && (q0 < T);
-            bool ok11 = (kc9 <= q0) && (q0 < T);
-            bool ok02 = (kc0 <= q8) && (q8 < T);
-            bool ok03 = (kc1 <= q8) && (q8 < T);
-            bool ok12 = (kc8 <= q8) && (q8 < T);
-            bool ok13 = (kc9 <= q8) && (q8 < T);
+            int dk0 = s_doc[c0], dk1 = s_doc[c0 + 1], dk8 = s_doc[c0 + 8], dk9 = s_doc[c0 + 9];
+            bool ok00 = (kc0 <= q0) && (dq0 >= 0) && (dk0 == dq0);
+            bool ok01 = (kc1 <= q0) && (dq0 >= 0) && (dk1 == dq0);
+            bool ok10 = (kc8 <= q0) && (dq0 >= 0) && (dk8 == dq0);
+            bool ok11 = (kc9 <= q0) && (dq0 >= 0) && (dk9 == dq0);
+            bool ok02 = (kc0 <= q8) && (dq8 >= 0) && (dk0 == dq8);
+            bool ok03 = (kc1 <= q8) && (dq8 >= 0) && (dk1 == dq8);
+            bool ok12 = (kc8 <= q8) && (dq8 >= 0) && (dk8 == dq8);
+            bool ok13 = (kc9 <= q8) && (dq8 >= 0) && (dk9 == dq8);
 
             float ds0[4], ds1[4];
             ds0[0] = ok00 ? scale * exp2f(s0[0] * scale_log2 - lse0) * (dp0[0] - D0) : 0.0f;
@@ -1386,17 +1444,17 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
 
 static inline void launch_llm_flash_fwd(
         __nv_bfloat16* o_flat, float* lse, const __nv_bfloat16* Q,
-        const __nv_bfloat16* K, const __nv_bfloat16* V,
+        const __nv_bfloat16* K, const __nv_bfloat16* V, const int* doc_ids,
         int B, int nh, int nkv, int T, int d, float scale, cudaStream_t stream) {
     int n_tiles = (T + 15) >> 4;
     if (d <= 64) {
         int n_qgroups = (n_tiles + 3) >> 2;
         llm_flash_attn_fwd_kernel<64, 4><<<B * nh * n_qgroups, 128, 0, stream>>>(
-            o_flat, lse, Q, K, V, B, nh, nkv, T, d, scale);
+            o_flat, lse, Q, K, V, doc_ids, B, nh, nkv, T, d, scale);
     } else {
         int n_qgroups = (n_tiles + 3) >> 2;
         llm_flash_attn_fwd_kernel<128, 4><<<B * nh * n_qgroups, 128, 0, stream>>>(
-            o_flat, lse, Q, K, V, B, nh, nkv, T, d, scale);
+            o_flat, lse, Q, K, V, doc_ids, B, nh, nkv, T, d, scale);
     }
 }
 
@@ -1404,6 +1462,7 @@ static inline void launch_llm_flash_bwd(
         __nv_bfloat16* dQ, __nv_bfloat16* dK, __nv_bfloat16* dV, float* bwd_D,
         const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
         const __nv_bfloat16* o_flat, const __nv_bfloat16* do_flat, const float* lse,
+        const int* doc_ids,
         int B, int nh, int nkv, int T, int d, float scale, cudaStream_t stream) {
     int warps_per_blk = 8;
     llm_flash_bwd_pre_D_kernel<<<(B * nh * T + warps_per_blk - 1) / warps_per_blk, warps_per_blk * 32, 0, stream>>>(
@@ -1412,16 +1471,16 @@ static inline void launch_llm_flash_bwd(
     if (d <= 64) {
         int n_groups = (n_tiles + 3) >> 2;
         llm_flash_attn_bwd_dkv_kernel<64, 4><<<B * nkv * n_groups, 128, 0, stream>>>(
-            dK, dV, Q, K, V, do_flat, lse, bwd_D, B, nh, nkv, T, d, scale);
+            dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
         llm_flash_attn_bwd_dq_kernel<64, 4><<<B * nh * n_groups, 128, 0, stream>>>(
-            dQ, Q, K, V, do_flat, lse, bwd_D, B, nh, nkv, T, d, scale);
+            dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
     } else {
         // WARPS=2 for D_PAD=128 keeps smem=26KB (fits default 48KB smem, 0 spills!)
         int n_groups = (n_tiles + 1) >> 1;
         llm_flash_attn_bwd_dkv_kernel<128, 2><<<B * nkv * n_groups, 64, 0, stream>>>(
-            dK, dV, Q, K, V, do_flat, lse, bwd_D, B, nh, nkv, T, d, scale);
+            dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
         llm_flash_attn_bwd_dq_kernel<128, 2><<<B * nh * n_groups, 64, 0, stream>>>(
-            dQ, Q, K, V, do_flat, lse, bwd_D, B, nh, nkv, T, d, scale);
+            dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
     }
 }
 #endif
