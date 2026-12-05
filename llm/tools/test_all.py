@@ -475,8 +475,9 @@ def test_lora_merge_hf_roundtrip_and_ndebug():
 
 
 def test_gsm8k_verifier():
-    print("=== [Test 9] C++ GSM8K Answer Verifier ===")
+    print("=== [Test 9] C++ GSM8K Answer Verifier & GPU Top-k/Top-p Sampling ===")
     subprocess.run([COMP_F32, "gsm8k_verifier"], check=True)
+    subprocess.run([COMP_BF16, "topk_topp"], check=True)
     print()
 
 

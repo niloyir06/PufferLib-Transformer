@@ -484,6 +484,8 @@ struct GRPOConfig {
     int grpo_epochs = 2;
     int train_micro_batch = 8; // divides B_rollout
     float temperature = 0.8f;
+    int top_k = 0;             // 0 = disabled (full vocab), >0 = exact GPU Top-k
+    float top_p = 1.0f;        // 1.0 = disabled, (0,1) = exact GPU Top-p nucleus
     float clip_eps = 0.2f;
     float kl_coef = 0.04f;
 };
@@ -523,7 +525,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     }
 
     LLMGenerator gen;
-    gen.init(&m, B_ro, T_full, P_len);
+    gen.init(&m, B_ro, T_full, P_len, tc.use_cudagraphs != 0);
 
     LLMOptimizer opt;
     size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
@@ -657,10 +659,10 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
             }
         }
 
-        // 2. Zero-copy batched rollout generation using live weights (+ left-pad & EOS early stop!)
+        // 2. Zero-copy batched rollout generation using live weights (+ CUDA-graphed decode, Top-k/Top-p & EOS!)
         gen.generate_batch(h_prompts, B_ro, P_len, max_new, gc.temperature,
             (uint64_t)tc.seed + (uint64_t)step * 997ULL, h_comp, nullptr,
-            h_pstarts, bank.eos_token_id);
+            h_pstarts, bank.eos_token_id, gc.top_k, gc.top_p);
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
 
@@ -839,7 +841,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
 }
 
 static void run_eval_gsm8k(const char* model_path, const char* data_path,
-        int B, int max_new, int limit, const char* backend_name) {
+        int B, int max_new, int limit, const char* backend_name, bool use_cudagraphs = true) {
     LLMBackend be;
     be.init(backend_name, 0, true);
 
@@ -856,7 +858,7 @@ static void run_eval_gsm8k(const char* model_path, const char* data_path,
     m.load_weights(model_path);
 
     LLMGenerator gen;
-    gen.init(&m, B, P_len + max_new, P_len);
+    gen.init(&m, B, P_len + max_new, P_len, use_cudagraphs);
 
     int* h_prompts = (int*)malloc((size_t)B * P_len * sizeof(int));
     int* h_pstarts = (int*)malloc((size_t)B * sizeof(int));

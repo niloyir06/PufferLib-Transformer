@@ -6,7 +6,8 @@
 #include "llm_grpo.cu"
 
 static void run_generate_cli(const char* model_path, const char* tokens_csv,
-        int B, int max_new, float temp, uint64_t seed, const char* backend_name) {
+        int B, int max_new, float temp, int top_k, float top_p, uint64_t seed,
+        const char* backend_name, bool use_cudagraphs) {
     // Parse comma-separated prompt token IDs
     int prompt_ids[2048];
     int P_len = 0;
@@ -27,15 +28,15 @@ static void run_generate_cli(const char* model_path, const char* tokens_csv,
     m.load_weights(model_path);
 
     LLMGenerator gen;
-    gen.init(&m, B, P_len + max_new, P_len);
+    gen.init(&m, B, P_len + max_new, P_len, use_cudagraphs);
 
     int* h_prompts = (int*)malloc((size_t)B * P_len * sizeof(int));
     for (int b = 0; b < B; b++) memcpy(h_prompts + (size_t)b * P_len, prompt_ids, P_len * sizeof(int));
     int* h_out = (int*)malloc((size_t)B * max_new * sizeof(int));
 
     // Warmup 1 pass if benchmarking batch > 1
-    if (B > 1) gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out);
-    double dt = gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out);
+    if (B > 1) gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out, nullptr, nullptr, -1, top_k, top_p);
+    double dt = gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out, nullptr, nullptr, -1, top_k, top_p);
 
     printf("GEN_TOKENS:");
     for (int i = 0; i < max_new; i++) printf("%s%d", i ? "," : "", h_out[i]);
@@ -171,6 +172,8 @@ int main(int argc, char** argv) {
     int max_new = 32;
     int eval_limit = 0;
     float temp = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
     LLMTrainConfig tc;
     LLMLoRAConfig lc;
     GRPOConfig gc;
@@ -185,6 +188,8 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--max-new=", &v)) { max_new = atoi(v); gc.max_new = max_new; }
         else if (match_arg(argv[i], "--limit=", &v)) eval_limit = atoi(v);
         else if (match_arg(argv[i], "--temp=", &v)) { temp = (float)atof(v); gc.temperature = temp; }
+        else if (match_arg(argv[i], "--top-k=", &v)) { top_k = atoi(v); gc.top_k = top_k; }
+        else if (match_arg(argv[i], "--top-p=", &v)) { top_p = (float)atof(v); gc.top_p = top_p; }
         else if (match_arg(argv[i], "--prompts=", &v)) gc.prompts_per_step = atoi(v);
         else if (match_arg(argv[i], "--group=", &v)) gc.group_size = atoi(v);
         else if (match_arg(argv[i], "--grpo-epochs=", &v)) gc.grpo_epochs = atoi(v);
@@ -225,13 +230,14 @@ int main(int argc, char** argv) {
         run_bench(model_path, tc, lc);
     } else if (strcmp(mode, "generate") == 0) {
         LLM_CHECK(model_path[0] && tokens_csv[0], "generate requires --model and --tokens");
-        run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, (uint64_t)tc.seed, tc.backend);
+        run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, top_k, top_p,
+            (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0);
     } else if (strcmp(mode, "grpo") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
         run_grpo(model_path, data_path, out_path, tc, lc, gc);
     } else if (strcmp(mode, "eval_gsm8k") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
-        run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit, tc.backend);
+        run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit, tc.backend, tc.use_cudagraphs != 0);
     } else {
         fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k)\n", mode);
         return 1;

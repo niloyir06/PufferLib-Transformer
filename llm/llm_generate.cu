@@ -6,7 +6,23 @@
 // - Parallel Prompt Prefill populating per-layer KV cache (L, 2, B, nkv, T_max, d)
 //   with full left-padding mask support (variable-length batched prompts!)
 // - Batched KV-cached decode with 4-warp Split-K FlashDecoding (supports d<=128, any GQA group)
-// - Greedy + exact 1-pass Temperature Gumbel-Max sampling + EOS early stopping
+// - Full-layer CUDA-Graphed decode loop with device-side pos/step/EOS tracking (zero per-token launch overhead!)
+// - Greedy + 1-pass Gumbel-Max + exact GPU Top-k / Top-p (Nucleus) sampling + EOS early stopping
+
+struct DecodeStepState {
+    int pos;
+    int step;
+    int done_count;
+    int _pad;
+    uint64_t seed;
+};
+
+__global__ void llm_decode_advance_kernel(DecodeStepState* st) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        st->pos += 1;
+        st->step += 1;
+    }
+}
 
 __global__ void llm_build_leftpad_masks_kernel(int* __restrict__ doc_ids,
         int* __restrict__ pos_ids, const int* __restrict__ prompt_starts,
@@ -53,7 +69,8 @@ __global__ void llm_decode_qkv_append_kernel(
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
         const float* __restrict__ rope_inv_freq, const int* __restrict__ prompt_starts,
         int B, int nh, int nkv, int T_max, int d,
-        float rms_eps, int pos) {
+        float rms_eps, int pos_val, const int* pos_d = nullptr) {
+    int pos = pos_d ? pos_d[0] : pos_val;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp_id >= B * nh) return;
@@ -137,7 +154,8 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
         const llm_t* __restrict__ k_cache,   // (B, nkv, T_max, d)
         const llm_t* __restrict__ v_cache,   // (B, nkv, T_max, d)
         const int* __restrict__ prompt_starts, // (B,) optional left-pad offset
-        int B, int nh, int nkv, int T_max, int d, int pos, int S) {
+        int B, int nh, int nkv, int T_max, int d, int pos_val, int S, const int* pos_d = nullptr) {
+    int pos = pos_d ? pos_d[0] : pos_val;
     constexpr int WARPS = 4;
     __shared__ float s_m[WARPS];
     __shared__ float s_l[WARPS];
@@ -299,18 +317,47 @@ __global__ void llm_gather_last_tok_kernel(llm_t* __restrict__ dst,
     dst[idx] = src[((long)b * P + (P - 1)) * H + h];
 }
 
-// Sampling kernel: temperature == 0 -> exact greedy argmax; temperature > 0 -> Gumbel-max trick
-// (equivalent to exact multinomial softmax sampling in 1 streaming pass over V with 0 extra VRAM!)
-// Also outputs exact log_prob(sampled_token) under the un-tempered or tempered distribution!
+// Sampling kernel:
+// - temperature <= 0: exact greedy argmax
+// - temperature > 0, top_k <= 0, top_p >= 1: 1-pass Gumbel-Max over full vocab V
+// - temperature > 0, (top_k > 0 || top_p < 1): 256-bin logit histogram + exact rank-sorted Top-k / Top-p CDF!
+// Supports device-side step/seed/finished/done_count for zero-overhead CUDA-Graphed decoding!
 __global__ void llm_sample_logits_kernel(
-        int* __restrict__ out_tok, float* __restrict__ out_logprob,
+        int* __restrict__ cur_tok,
+        int* __restrict__ out_tokens,
+        float* __restrict__ out_logprob,
+        unsigned char* __restrict__ finished,
+        int* __restrict__ done_count_d,
         const llm_t* __restrict__ logits, int B, int V,
-        float temperature, uint64_t seed, int step) {
+        float temperature, int top_k, float top_p,
+        uint64_t seed_val, const uint64_t* seed_d,
+        int step_val, const int* step_d,
+        int max_new, int eos_token_id) {
     __shared__ float s_val[32];
     __shared__ int s_idx[32];
     __shared__ float s_sum[32];
+    __shared__ int s_hist[256];
+    __shared__ float s_phist[256];
+    __shared__ float s_cand_v[512];
+    __shared__ int s_cand_i[512];
+    __shared__ float s_sort_v[512];
+    __shared__ int s_sort_i[512];
+    __shared__ int s_cand_n;
+
     int b = blockIdx.x;
     if (b >= B) return;
+    int step = step_d ? step_d[0] : step_val;
+    uint64_t seed = seed_d ? seed_d[0] : seed_val;
+
+    if (finished && finished[b]) {
+        if (threadIdx.x == 0) {
+            cur_tok[b] = eos_token_id;
+            if (out_tokens) out_tokens[b * max_new + step] = eos_token_id;
+            if (out_logprob) out_logprob[out_tokens ? (b * max_new + step) : b] = 0.0f;
+        }
+        return;
+    }
+
     const llm_t* row = logits + (long)b * V;
 
     // 1. Exact max logit (and greedy argmax)
@@ -320,7 +367,6 @@ __global__ void llm_sample_logits_kernel(
         float lv = llm_to_f32(row[v]);
         if (lv > max_l) { max_l = lv; argmax_l = v; }
     }
-    // Warp reduce argmax
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xffffffff, max_l, off);
         int oi = __shfl_xor_sync(0xffffffff, argmax_l, off);
@@ -343,41 +389,195 @@ __global__ void llm_sample_logits_kernel(
     float global_max = s_val[0];
     int chosen = s_idx[0];
 
-    // 2. If temperature > 0, exact categorical sampling via Gumbel-Max: argmax_v (logit[v]/T - log(-log(u)))
+    // 2. Sampling when temperature > 0
     if (temperature > 0.0f) {
         float inv_T = 1.0f / temperature;
-        float best_g = -1e30f;
-        int best_v = 0;
-        curandStatePhilox4_32_10_t rng;
-        // Collision-free unique Philox subsequence per (b, step, threadIdx.x) for any max_new & B!
-        uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
-        curand_init(seed, rng_seq, 0, &rng);
-        for (int v = threadIdx.x; v < V; v += blockDim.x) {
-            float u = curand_uniform(&rng); // (0, 1]
-            u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
-            float gumbel = -logf(-logf(u));
-            float score = llm_to_f32(row[v]) * inv_T + gumbel;
-            if (score > best_g) { best_g = score; best_v = v; }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffff, best_g, off);
-            int oi = __shfl_xor_sync(0xffffffff, best_v, off);
-            if (ov > best_g || (ov == best_g && oi < best_v)) { best_g = ov; best_v = oi; }
-        }
-        if (lane == 0) { s_val[warp] = best_g; s_idx[warp] = best_v; }
-        __syncthreads();
-        if (warp == 0) {
-            float mv = (lane < nwarps) ? s_val[lane] : -1e30f;
-            int mi = (lane < nwarps) ? s_idx[lane] : 0;
-            for (int off = 16; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xffffffff, mv, off);
-                int oi = __shfl_xor_sync(0xffffffff, mi, off);
-                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        bool do_filter = (top_k > 0 && top_k < V) || (top_p > 0.0f && top_p < 1.0f);
+
+        if (!do_filter) {
+            // Exact 1-pass categorical sampling via Gumbel-Max
+            float best_g = -1e30f;
+            int best_v = 0;
+            curandStatePhilox4_32_10_t rng;
+            uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
+            curand_init(seed, rng_seq, 0, &rng);
+            for (int v = threadIdx.x; v < V; v += blockDim.x) {
+                float u = curand_uniform(&rng);
+                u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+                float gumbel = -logf(-logf(u));
+                float score = llm_to_f32(row[v]) * inv_T + gumbel;
+                if (score > best_g) { best_g = score; best_v = v; }
             }
-            if (lane == 0) s_idx[0] = mi;
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffff, best_g, off);
+                int oi = __shfl_xor_sync(0xffffffff, best_v, off);
+                if (ov > best_g || (ov == best_g && oi < best_v)) { best_g = ov; best_v = oi; }
+            }
+            if (lane == 0) { s_val[warp] = best_g; s_idx[warp] = best_v; }
+            __syncthreads();
+            if (warp == 0) {
+                float mv = (lane < nwarps) ? s_val[lane] : -1e30f;
+                int mi = (lane < nwarps) ? s_idx[lane] : 0;
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov = __shfl_xor_sync(0xffffffff, mv, off);
+                    int oi = __shfl_xor_sync(0xffffffff, mi, off);
+                    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+                }
+                if (lane == 0) s_idx[0] = mi;
+            }
+            __syncthreads();
+            chosen = s_idx[0];
+        } else {
+            // Exact Top-k / Top-p via 256-bin logit-delta histogram + rank-sorted smem candidate pool!
+            float max_s = global_max * inv_T;
+            s_hist[threadIdx.x] = 0;
+            s_phist[threadIdx.x] = 0.0f;
+            __syncthreads();
+
+            float sum_e_loc = 0.0f;
+            int cnt255_loc = 0;
+            float sum255_loc = 0.0f;
+            for (int v = threadIdx.x; v < V; v += blockDim.x) {
+                float z = llm_to_f32(row[v]) * inv_T;
+                float e = __expf(z - max_s);
+                sum_e_loc += e;
+                int bin = (int)((max_s - z) * 16.0f);
+                if (bin < 0) bin = 0;
+                if (bin < 255) {
+                    atomicAdd(&s_hist[bin], 1);
+                    atomicAdd(&s_phist[bin], e);
+                } else {
+                    cnt255_loc += 1;
+                    sum255_loc += e;
+                }
+            }
+            float sum_e_all = llm_block_sum(sum_e_loc, s_sum);
+            float sum255_all = llm_block_sum(sum255_loc, s_val);
+            float cnt255_all = llm_block_sum((float)cnt255_loc, s_sum);
+            if (threadIdx.x == 0) {
+                s_hist[255] = (int)cnt255_all;
+                s_phist[255] = sum255_all;
+                s_val[0] = sum_e_all;
+                int c_bin = 255, cum_cnt = 0;
+                float cum_e = 0.0f;
+                float p_target = (top_p > 0.0f && top_p < 1.0f) ? (top_p * sum_e_all) : 1e30f;
+                int k_target = (top_k > 0 && top_k < V) ? top_k : V;
+                for (int bi = 0; bi < 256; bi++) {
+                    cum_cnt += s_hist[bi];
+                    cum_e += s_phist[bi];
+                    c_bin = bi;
+                    if (cum_cnt >= k_target || cum_e >= p_target) break;
+                }
+                s_idx[0] = c_bin;
+                s_idx[1] = cum_cnt;
+                s_cand_n = 0;
+            }
+            __syncthreads();
+            int c_bin = s_idx[0];
+            int cum_cnt = s_idx[1];
+
+            if (cum_cnt > 0 && cum_cnt <= 512) {
+                for (int v = threadIdx.x; v < V; v += blockDim.x) {
+                    float z = llm_to_f32(row[v]) * inv_T;
+                    int bin = (int)((max_s - z) * 16.0f);
+                    if (bin < 0) bin = 0;
+                    else if (bin > 255) bin = 255;
+                    if (bin <= c_bin) {
+                        int slot = atomicAdd(&s_cand_n, 1);
+                        if (slot < 512) {
+                            s_cand_v[slot] = z;
+                            s_cand_i[slot] = v;
+                        }
+                    }
+                }
+                __syncthreads();
+                int M = s_cand_n < 512 ? s_cand_n : 512;
+
+                // Exact deterministic parallel rank-sort descending by (val, -idx)
+                for (int j = threadIdx.x; j < M; j += blockDim.x) {
+                    float vj = s_cand_v[j];
+                    int ij = s_cand_i[j];
+                    int rank = 0;
+                    for (int t = 0; t < M; t++) {
+                        float vt = s_cand_v[t];
+                        if (vt > vj || (vt == vj && s_cand_i[t] < ij)) rank++;
+                    }
+                    s_sort_v[rank] = vj;
+                    s_sort_i[rank] = ij;
+                }
+                __syncthreads();
+
+                if (threadIdx.x == 0) {
+                    int keep = M;
+                    if (top_k > 0 && top_k < keep) keep = top_k;
+                    if (keep < 1) keep = 1;
+                    float keep_sum = 0.0f;
+                    for (int i = 0; i < keep; i++) keep_sum += __expf(s_sort_v[i] - max_s);
+                    if (top_p > 0.0f && top_p < 1.0f) {
+                        float denom = (top_k > 0 && top_k < V) ? keep_sum : s_val[0];
+                        float p_cut = top_p * denom;
+                        float acc = 0.0f;
+                        int p_keep = keep;
+                        for (int i = 0; i < keep; i++) {
+                            acc += __expf(s_sort_v[i] - max_s);
+                            if (acc >= p_cut) { p_keep = i + 1; break; }
+                        }
+                        keep = p_keep;
+                        keep_sum = acc;
+                    }
+                    curandStatePhilox4_32_10_t rng;
+                    uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12);
+                    curand_init(seed, rng_seq, 0, &rng);
+                    float u = curand_uniform(&rng);
+                    float target = u * keep_sum;
+                    float acc = 0.0f;
+                    int pick = s_sort_i[keep - 1];
+                    for (int i = 0; i < keep; i++) {
+                        acc += __expf(s_sort_v[i] - max_s);
+                        if (acc >= target) { pick = s_sort_i[i]; break; }
+                    }
+                    s_idx[0] = pick;
+                }
+                __syncthreads();
+                chosen = s_idx[0];
+            } else {
+                // Fallback for wide flat distributions (>512 candidates in cutoff bin): thresholded Gumbel-Max
+                float thresh = max_s - (float)(c_bin + 1) * 0.0625f;
+                float best_g = -1e30f;
+                int best_v = chosen;
+                curandStatePhilox4_32_10_t rng;
+                uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
+                curand_init(seed, rng_seq, 0, &rng);
+                for (int v = threadIdx.x; v < V; v += blockDim.x) {
+                    float z = llm_to_f32(row[v]) * inv_T;
+                    if (z >= thresh) {
+                        float u = curand_uniform(&rng);
+                        u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+                        float score = z - logf(-logf(u));
+                        if (score > best_g) { best_g = score; best_v = v; }
+                    }
+                }
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov = __shfl_xor_sync(0xffffffff, best_g, off);
+                    int oi = __shfl_xor_sync(0xffffffff, best_v, off);
+                    if (ov > best_g || (ov == best_g && oi < best_v)) { best_g = ov; best_v = oi; }
+                }
+                if (lane == 0) { s_val[warp] = best_g; s_idx[warp] = best_v; }
+                __syncthreads();
+                if (warp == 0) {
+                    float mv = (lane < nwarps) ? s_val[lane] : -1e30f;
+                    int mi = (lane < nwarps) ? s_idx[lane] : chosen;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        float ov = __shfl_xor_sync(0xffffffff, mv, off);
+                        int oi = __shfl_xor_sync(0xffffffff, mi, off);
+                        if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+                    }
+                    if (lane == 0) s_idx[0] = mi;
+                }
+                __syncthreads();
+                chosen = s_idx[0];
+            }
         }
-        __syncthreads();
-        chosen = s_idx[0];
     }
 
     // 3. Exact log_prob of chosen token (if requested)
@@ -390,10 +590,17 @@ __global__ void llm_sample_logits_kernel(
         }
         sum_e = llm_block_sum(sum_e, s_sum);
         if (threadIdx.x == 0) {
-            out_logprob[b] = llm_to_f32(row[chosen]) * inv_T - (m_scaled + logf(sum_e));
+            out_logprob[out_tokens ? (b * max_new + step) : b] = llm_to_f32(row[chosen]) * inv_T - (m_scaled + logf(sum_e));
         }
     }
-    if (threadIdx.x == 0) out_tok[b] = chosen;
+    if (threadIdx.x == 0) {
+        cur_tok[b] = chosen;
+        if (out_tokens) out_tokens[b * max_new + step] = chosen;
+        if (finished && eos_token_id >= 0 && chosen == eos_token_id) {
+            finished[b] = 1;
+            if (done_count_d) atomicAdd(done_count_d, 1);
+        }
+    }
 }
 
 struct LLMGenerator {
@@ -437,14 +644,32 @@ struct LLMGenerator {
     llm_t* pf_lora_tmp = nullptr; // (max_B * max_T, 3*r)
     int*   pf_doc_ids = nullptr;  // (max_B * max_T,)
     int*   pf_pos_ids = nullptr;  // (max_B * max_T,)
+    // Persistent device buffers for zero-malloc, CUDA-graphed batched generation
+    int*   d_prompt = nullptr;       // (max_B * pf_max_T,)
+    int*   d_cur = nullptr;          // (max_B,)
+    int*   d_pstarts = nullptr;      // (max_B,)
+    int*   d_out_tokens = nullptr;   // (max_B * max_T,)
+    float* d_out_lp = nullptr;       // (max_B * max_T,)
+    unsigned char* d_finished = nullptr; // (max_B,)
+    DecodeStepState* d_state = nullptr;
+
+    cudaStream_t gen_stream = nullptr;
+    cudaGraphExec_t decode_graph = nullptr;
+    bool use_decode_graph = true;
+    int g_B = -1, g_max_new = -1, g_top_k = -1, g_eos = -2;
+    float g_temp = -1.0f, g_top_p = -1.0f;
+    bool g_has_pstarts = false, g_has_lp = false, g_do_lora = false;
+    int pf_max_T = 0;
 
     bool use_flash = false;
 
-    void init(LLMModel* model, int B_max, int T_max, int prefill_max_T = 0) {
+    void init(LLMModel* model, int B_max, int T_max, int prefill_max_T = 0, bool enable_decode_graph = true) {
         m = model;
         max_B = B_max;
         max_T = T_max;
         int pf_T = (prefill_max_T > 0) ? prefill_max_T : T_max;
+        pf_max_T = pf_T;
+        use_decode_graph = enable_decode_graph;
         const auto& c = m->cfg;
         LLM_CHECK(c.head_dim <= 128, "LLMGenerator FlashDecoding currently supports head_dim <= 128");
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
@@ -492,7 +717,15 @@ struct LLMGenerator {
         if (m->lora_cfg.enabled()) {
             alloc.reg(&pf_lora_tmp, N_pf * 3 * m->lora_cfg.rank);
         }
+        alloc.reg(&d_prompt, N_pf);
+        alloc.reg(&d_cur, (size_t)max_B);
+        alloc.reg(&d_pstarts, (size_t)max_B);
+        alloc.reg(&d_out_tokens, (size_t)max_B * max_T);
+        alloc.reg(&d_out_lp, (size_t)max_B * max_T);
+        alloc.reg(&d_finished, (size_t)max_B);
+        alloc.reg(&d_state, 1);
         alloc.allocate(true);
+        LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&gen_stream, cudaStreamNonBlocking));
     }
 
     void lora_fwd_gen(const llm_t* X, const llm_t* A, const llm_t* B_w, llm_t* Y,
@@ -593,9 +826,9 @@ struct LLMGenerator {
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
-    // Single-token decode step at position `pos`: cur_tokens_d (B,) -> appends KV at `pos` & writes logits (B, V).
+    // Single-token decode step at position `pos` (or dynamic `*pos_d` inside CUDA Graph!).
     void decode_step(const int* cur_tokens_d, int B, int pos, cudaStream_t stream,
-            const int* prompt_starts_d = nullptr) {
+            const int* prompt_starts_d = nullptr, const int* pos_d = nullptr) {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
@@ -604,8 +837,9 @@ struct LLMGenerator {
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
 
         int S = 1;
-        if (B * nh < 2 * m->be->sm_count && pos >= 32) S = 4;
-        if (B * nh < m->be->sm_count && pos >= 256) S = 8;
+        int ref_pos = pos_d ? max_T : pos;
+        if (B * nh < 2 * m->be->sm_count && ref_pos >= 32) S = 4;
+        if (B * nh < m->be->sm_count && ref_pos >= 256) S = 8;
         if (S > max_splits) S = max_splits;
 
         llm_embed_fwd_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, m->embed, cur_tokens_d, B, H);
@@ -622,14 +856,14 @@ struct LLMGenerator {
             }
             llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
                 Q_cur, k_layer, v_layer, qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps, pos);
+                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps, pos, pos_d);
 
             if (d <= 64) {
                 llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S, pos_d);
             } else {
                 llm_flash_decode_kernel<4><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S, pos_d);
             }
             if (S > 1) {
                 llm_flash_decode_merge_kernel<<<B * nh, d, 0, stream>>>(
@@ -655,87 +889,124 @@ struct LLMGenerator {
     }
 
     // Generate up to `max_new` tokens for a batch of prompts (B, P_len) on host.
-    // Supports optional left-padding (`h_prompt_starts`) and EOS early stopping (`eos_token_id >= 0`).
+    // Supports left-padding (`h_prompt_starts`), EOS early stopping (`eos_token_id >= 0`),
+    // Top-k (`top_k > 0`), Top-p (`0 < top_p < 1`), and full-layer CUDA-Graphed decode!
     // Returns decode time in seconds.
     double generate_batch(const int* h_prompts, int B, int P_len, int max_new,
             float temperature, uint64_t seed, int* h_out_tokens, float* h_out_logprobs = nullptr,
-            const int* h_prompt_starts = nullptr, int eos_token_id = -1) {
-        LLM_CHECK(B <= max_B && P_len + max_new <= max_T, "generate_batch exceeds generator max_B / max_T");
-        int* d_prompt = nullptr;
-        int* d_cur = nullptr;
-        int* d_pstarts = nullptr;
-        float* d_lp = nullptr;
-        LLM_CUDA_CHECK(cudaMalloc(&d_prompt, (size_t)B * P_len * sizeof(int)));
-        LLM_CUDA_CHECK(cudaMalloc(&d_cur, (size_t)B * sizeof(int)));
+            const int* h_prompt_starts = nullptr, int eos_token_id = -1,
+            int top_k = 0, float top_p = 1.0f) {
+        LLM_CHECK(B <= max_B && P_len <= pf_max_T && P_len + max_new <= max_T,
+            "generate_batch exceeds generator max_B / pf_max_T / max_T");
+        const int* pstarts_ptr = nullptr;
         if (h_prompt_starts) {
-            LLM_CUDA_CHECK(cudaMalloc(&d_pstarts, (size_t)B * sizeof(int)));
-            LLM_CUDA_CHECK(cudaMemcpy(d_pstarts, h_prompt_starts, (size_t)B * sizeof(int), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_pstarts, h_prompt_starts, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+            pstarts_ptr = d_pstarts;
         }
-        if (h_out_logprobs) LLM_CUDA_CHECK(cudaMalloc(&d_lp, (size_t)B * sizeof(float)));
-        LLM_CUDA_CHECK(cudaMemcpy(d_prompt, h_prompts, (size_t)B * P_len * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_prompt, h_prompts, (size_t)B * P_len * sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_finished, 0, (size_t)B, gen_stream));
 
-        int* h_step_tok = (int*)malloc((size_t)B * sizeof(int));
-        float* h_step_lp = h_out_logprobs ? (float*)malloc((size_t)B * sizeof(float)) : nullptr;
-        unsigned char* finished = (unsigned char*)calloc((size_t)B, 1);
+        DecodeStepState h_st;
+        h_st.pos = P_len;
+        h_st.step = 0;
+        h_st.done_count = 0;
+        h_st._pad = 0;
+        h_st.seed = seed;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_state, &h_st, sizeof(DecodeStepState), cudaMemcpyHostToDevice, gen_stream));
 
-        prefill(d_prompt, B, P_len, 0, d_pstarts);
-        llm_sample_logits_kernel<<<B, 256, 0, 0>>>(d_cur, d_lp, logits, B, m->cfg.vocab_size, temperature, seed, 0);
-        LLM_CUDA_CHECK(cudaMemcpy(h_step_tok, d_cur, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
-        if (h_out_logprobs) LLM_CUDA_CHECK(cudaMemcpy(h_step_lp, d_lp, (size_t)B * sizeof(float), cudaMemcpyDeviceToHost));
-        int done_count = 0;
-        for (int b = 0; b < B; b++) {
-            h_out_tokens[b * max_new + 0] = h_step_tok[b];
-            if (h_out_logprobs) h_out_logprobs[b * max_new + 0] = h_step_lp[b];
-            if (eos_token_id >= 0 && h_step_tok[b] == eos_token_id) {
-                finished[b] = 1;
-                done_count++;
+        float* lp_ptr = h_out_logprobs ? d_out_lp : nullptr;
+        unsigned char* fin_ptr = (eos_token_id >= 0) ? d_finished : nullptr;
+        int* done_ptr = (eos_token_id >= 0) ? &d_state->done_count : nullptr;
+
+        // Prefill + step 0
+        prefill(d_prompt, B, P_len, gen_stream, pstarts_ptr);
+        llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+            d_cur, d_out_tokens, lp_ptr, fin_ptr, done_ptr,
+            logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+            seed, &d_state->seed, 0, &d_state->step, max_new, eos_token_id);
+
+        // Advance step to 1 (pos stays at P_len for first decode_step!)
+        h_st.pos = P_len;
+        h_st.step = 1;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(&d_state->step, &h_st.step, sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+
+        // Ensure cached CUDA Graph matches current decode signature (reused across all GRPO steps & eval batches!)
+        bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool has_ps = (pstarts_ptr != nullptr);
+        bool has_lp = (lp_ptr != nullptr);
+        bool can_graph = use_decode_graph && (max_new > 1);
+        if (can_graph) {
+            bool need_capture = (decode_graph == nullptr) || g_B != B || g_max_new != max_new
+                || g_top_k != top_k || g_eos != eos_token_id || g_temp != temperature
+                || g_top_p != top_p || g_has_pstarts != has_ps || g_has_lp != has_lp || g_do_lora != do_lora;
+            if (need_capture) {
+                if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
+                // Capture 1 full decode step (all L layers + LM head + sample + EOS + advance)
+                // Save step-0 state? Wait: capture runs on dry state without corrupting step 0 because
+                // we capture BEFORE step 1 runs — actually capturing does NOT execute kernels!
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+                cudaGraph_t g = nullptr;
+                LLM_CUDA_CHECK(cudaStreamBeginCapture(gen_stream, cudaStreamCaptureModeRelaxed));
+                decode_step(d_cur, B, P_len, gen_stream, pstarts_ptr, &d_state->pos);
+                llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+                    d_cur, d_out_tokens, lp_ptr, fin_ptr, done_ptr,
+                    logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+                    seed, &d_state->seed, 1, &d_state->step, max_new, eos_token_id);
+                llm_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_state);
+                LLM_CUDA_CHECK(cudaStreamEndCapture(gen_stream, &g));
+                LLM_CUDA_CHECK(cudaGraphInstantiate(&decode_graph, g, nullptr, nullptr, 0));
+                LLM_CUDA_CHECK(cudaGraphDestroy(g));
+                g_B = B; g_max_new = max_new; g_top_k = top_k; g_eos = eos_token_id;
+                g_temp = temperature; g_top_p = top_p; g_has_pstarts = has_ps;
+                g_has_lp = has_lp; g_do_lora = do_lora;
             }
         }
 
-        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
         double t0 = llm_wall_time();
+        int executed_steps = max_new;
         for (int step = 1; step < max_new; step++) {
-            if (eos_token_id >= 0 && done_count == B) {
-                for (int s = step; s < max_new; s++) {
-                    for (int b = 0; b < B; b++) {
-                        h_out_tokens[b * max_new + s] = eos_token_id;
-                        if (h_out_logprobs) h_out_logprobs[b * max_new + s] = 0.0f;
-                    }
+            if (eos_token_id >= 0 && (step == 1 || (step & 7) == 0)) {
+                int h_done = 0;
+                LLM_CUDA_CHECK(cudaMemcpyAsync(&h_done, &d_state->done_count, sizeof(int), cudaMemcpyDeviceToHost, gen_stream));
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+                if (h_done >= B) {
+                    executed_steps = step;
+                    break;
                 }
-                break;
             }
-            decode_step(d_cur, B, P_len + step - 1, 0, d_pstarts);
-            llm_sample_logits_kernel<<<B, 256, 0, 0>>>(d_cur, d_lp, logits, B, m->cfg.vocab_size, temperature, seed, step);
-            LLM_CUDA_CHECK(cudaMemcpy(h_step_tok, d_cur, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
-            if (h_out_logprobs) LLM_CUDA_CHECK(cudaMemcpy(h_step_lp, d_lp, (size_t)B * sizeof(float), cudaMemcpyDeviceToHost));
-            for (int b = 0; b < B; b++) {
-                if (finished[b]) {
-                    h_out_tokens[b * max_new + step] = eos_token_id;
-                    if (h_out_logprobs) h_out_logprobs[b * max_new + step] = 0.0f;
-                } else {
-                    h_out_tokens[b * max_new + step] = h_step_tok[b];
-                    if (h_out_logprobs) h_out_logprobs[b * max_new + step] = h_step_lp[b];
-                    if (eos_token_id >= 0 && h_step_tok[b] == eos_token_id) {
-                        finished[b] = 1;
-                        done_count++;
-                    }
-                }
+            if (can_graph && decode_graph) {
+                LLM_CUDA_CHECK(cudaGraphLaunch(decode_graph, gen_stream));
+            } else {
+                decode_step(d_cur, B, P_len + step - 1, gen_stream, pstarts_ptr, &d_state->pos);
+                llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+                    d_cur, d_out_tokens, lp_ptr, fin_ptr, done_ptr,
+                    logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+                    seed, &d_state->seed, step, &d_state->step, max_new, eos_token_id);
+                llm_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_state);
             }
         }
-        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
         double dt = llm_wall_time() - t0;
 
-        free(finished);
-        free(h_step_tok);
-        free(h_step_lp);
-        cudaFree(d_prompt);
-        cudaFree(d_cur);
-        if (d_pstarts) cudaFree(d_pstarts);
-        if (d_lp) cudaFree(d_lp);
+        LLM_CUDA_CHECK(cudaMemcpy(h_out_tokens, d_out_tokens, (size_t)B * max_new * sizeof(int), cudaMemcpyDeviceToHost));
+        if (h_out_logprobs) {
+            LLM_CUDA_CHECK(cudaMemcpy(h_out_logprobs, d_out_lp, (size_t)B * max_new * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        if (executed_steps < max_new) {
+            for (int b = 0; b < B; b++) {
+                for (int s = executed_steps; s < max_new; s++) {
+                    h_out_tokens[b * max_new + s] = eos_token_id;
+                    if (h_out_logprobs) h_out_logprobs[b * max_new + s] = 0.0f;
+                }
+            }
+        }
         return dt;
     }
 
     void free_all() {
+        if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
+        if (gen_stream) { cudaStreamDestroy(gen_stream); gen_stream = nullptr; }
         alloc.free_all();
     }
 };

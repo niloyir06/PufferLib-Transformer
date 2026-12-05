@@ -173,7 +173,10 @@ struct LLMAllocator {
     void allocate(bool zero = true) {
         if (total_bytes == 0) return;
         LLM_CUDA_CHECK(cudaMalloc(&base, total_bytes));
-        if (zero) LLM_CUDA_CHECK(cudaMemset(base, 0, total_bytes));
+        if (zero) {
+            LLM_CUDA_CHECK(cudaMemset(base, 0, total_bytes));
+            LLM_CUDA_CHECK(cudaStreamSynchronize(0)); // prevent races with cudaStreamNonBlocking!
+        }
         char* p = (char*)base;
         for (int i = 0; i < count; i++) {
             *entries[i].ptr_slot = (void*)p;

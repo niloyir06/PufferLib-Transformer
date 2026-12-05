@@ -387,6 +387,57 @@ static void cmd_gsm8k_verifier_test() {
     printf("[PASS] gsm8k_verifier_test (%d cases + >1500-char CoT)\n", n);
 }
 
+// 6. Exact GPU Top-k / Top-p Sampling distribution & support test!
+static void cmd_topk_topp_test() {
+    const int B = 2048, V = 2048;
+    float probs5[5] = {0.35f, 0.25f, 0.15f, 0.10f, 0.05f};
+    float tail_p = 0.10f / (float)(V - 5);
+    llm_t* h_logits = (llm_t*)malloc((size_t)B * V * sizeof(llm_t));
+    for (int b = 0; b < B; b++) {
+        for (int v = 0; v < V; v++) {
+            float p = (v < 5) ? probs5[v] : tail_p;
+            h_logits[(size_t)b * V + v] = llm_from_f32(logf(p));
+        }
+    }
+    llm_t* d_logits = nullptr;
+    int* d_tok = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_logits, (size_t)B * V * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, (size_t)B * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_logits, h_logits, (size_t)B * V * sizeof(llm_t), cudaMemcpyHostToDevice));
+    int* h_tok = (int*)malloc((size_t)B * sizeof(int));
+
+    auto run_case = [&](int top_k, float top_p, int max_allowed, const float* expect_freq, const char* label) {
+        llm_sample_logits_kernel<<<B, 256>>>(d_tok, nullptr, nullptr, nullptr, nullptr,
+            d_logits, B, V, 1.0f, top_k, top_p, 777ULL, nullptr, 0, nullptr, 1, -1);
+        LLM_CUDA_CHECK(cudaMemcpy(h_tok, d_tok, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
+        int cnt[8] = {0};
+        for (int b = 0; b < B; b++) {
+            LLM_CHECK(h_tok[b] >= 0 && h_tok[b] <= max_allowed, "top-k/top-p sampled out-of-support token!");
+            if (h_tok[b] < 8) cnt[h_tok[b]]++;
+        }
+        if (expect_freq) {
+            for (int k = 0; k <= max_allowed; k++) {
+                float f = (float)cnt[k] / (float)B;
+                LLM_CHECK(fabsf(f - expect_freq[k]) < 0.04f, "top-k/top-p empirical frequency mismatch!");
+            }
+        }
+        printf("  [PASS %s] 100%% in [0..%d], freq=[%.3f, %.3f, %.3f]\n",
+            label, max_allowed, (float)cnt[0] / B, (float)cnt[1] / B, (float)cnt[2] / B);
+    };
+
+    float exp_k3[3] = {0.35f / 0.75f, 0.25f / 0.75f, 0.15f / 0.75f};
+    run_case(3, 1.0f, 2, exp_k3, "top_k=3");
+    run_case(0, 0.72f, 2, exp_k3, "top_p=0.72");
+    float exp_k1[1] = {1.0f};
+    run_case(1, 1.0f, 0, exp_k1, "top_k=1");
+    float exp_kp[2] = {0.35f / 0.60f, 0.25f / 0.60f};
+    run_case(5, 0.65f, 1, exp_kp, "top_k=5+top_p=0.65");
+
+    free(h_logits); free(h_tok);
+    cudaFree(d_logits); cudaFree(d_tok);
+    printf("[PASS] topk_topp_test (all 4 support & distribution checks passed!)\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -404,6 +455,8 @@ int main(int argc, char** argv) {
             (uint64_t)strtoull(argv[7], nullptr, 10), atoi(argv[8]), argc >= 10 ? argv[9] : "auto");
     } else if (strcmp(argv[1], "gsm8k_verifier") == 0) {
         cmd_gsm8k_verifier_test();
+    } else if (strcmp(argv[1], "topk_topp") == 0) {
+        cmd_topk_topp_test();
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }
