@@ -1,0 +1,202 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "llm_sft.cu"
+#include "llm_generate.cu"
+#include "llm_grpo.cu"
+
+static void run_generate_cli(const char* model_path, const char* tokens_csv,
+        int B, int max_new, float temp, uint64_t seed, const char* backend_name) {
+    // Parse comma-separated prompt token IDs
+    int prompt_ids[2048];
+    int P_len = 0;
+    const char* p = tokens_csv;
+    while (*p && P_len < 2048) {
+        prompt_ids[P_len++] = atoi(p);
+        const char* c = strchr(p, ',');
+        if (!c) break;
+        p = c + 1;
+    }
+    assert(P_len > 0);
+
+    LLMBackend be;
+    be.init(backend_name, 0, true);
+    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(model_path);
+
+    LLMGenerator gen;
+    gen.init(&m, B, P_len + max_new, P_len);
+
+    int* h_prompts = (int*)malloc((size_t)B * P_len * sizeof(int));
+    for (int b = 0; b < B; b++) memcpy(h_prompts + (size_t)b * P_len, prompt_ids, P_len * sizeof(int));
+    int* h_out = (int*)malloc((size_t)B * max_new * sizeof(int));
+
+    // Warmup 1 pass if benchmarking batch > 1
+    if (B > 1) gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out);
+    double dt = gen.generate_batch(h_prompts, B, P_len, max_new, temp, seed, h_out);
+
+    printf("GEN_TOKENS:");
+    for (int i = 0; i < max_new; i++) printf("%s%d", i ? "," : "", h_out[i]);
+    printf("\n");
+    double dec_toks = (double)B * (max_new > 1 ? max_new - 1 : 1);
+    printf("[GEN] B=%d P=%d new=%d | decode_time=%.1fms | decode_tok/s=%.0f (per_seq=%.1f tok/s)\n",
+        B, P_len, max_new, dt * 1000.0, dec_toks / dt, (dec_toks / B) / dt);
+
+    free(h_prompts);
+    free(h_out);
+    gen.free_all();
+    m.free_all();
+    be.destroy();
+}
+
+static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LLMLoRAConfig& lc) {
+    LLMBackend be;
+    be.init(tc.backend, 0, true);
+
+    int B = tc.micro_batch_size, T = tc.seq_len, N = B * T;
+    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(model_path);
+    if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
+    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled());
+
+    LLMOptimizer opt;
+    size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
+    opt.init(&be);
+
+    int *d_tok = nullptr, *d_tgt = nullptr;
+    float *d_msk = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_tgt, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_msk, (size_t)N * sizeof(float)));
+    int* h_tok = (int*)malloc((size_t)N * sizeof(int));
+    int* h_tgt = (int*)malloc((size_t)N * sizeof(int));
+    float* h_msk = (float*)malloc((size_t)N * sizeof(float));
+    for (int i = 0; i < N; i++) {
+        h_tok[i] = (i * 31 + 7) % cfg.vocab_size;
+        h_tgt[i] = ((i + 1) * 31 + 7) % cfg.vocab_size;
+        h_msk[i] = 1.0f;
+    }
+    LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok, (size_t)N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt, (size_t)N * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk, (size_t)N * sizeof(float), cudaMemcpyHostToDevice));
+
+    size_t free_vram = 0, total_vram = 0;
+    cudaMemGetInfo(&free_vram, &total_vram);
+    double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
+
+    // Warmup
+    for (int w = 0; w < 3; w++) {
+        m.zero_grads(0);
+        m.forward_backward(d_tok, d_tgt, d_msk, B, T, 1.0f / (float)N, true, 0);
+        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, 0);
+    }
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    int iters = tc.total_steps > 0 ? tc.total_steps : 10;
+    double t0 = llm_wall_time();
+    for (int it = 0; it < iters; it++) {
+        m.zero_grads(0);
+        m.forward_backward(d_tok, d_tgt, d_msk, B, T, 1.0f / (float)N, true, 0);
+        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, 0);
+    }
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    double dt = (llm_wall_time() - t0) / iters;
+    printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
+        be.name, lc.enabled() ? "LoRA" : "Full", lc.rank, tc.grad_checkpoint,
+        B, T, (double)trainable / 1e6, used_gb, dt * 1000.0, (double)N / dt);
+
+    free(h_tok); free(h_tgt); free(h_msk);
+    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk);
+    opt.destroy();
+    m.free_all();
+    be.destroy();
+}
+
+static bool match_arg(const char* arg, const char* prefix, const char** val) {
+    size_t len = strlen(prefix);
+    if (strncmp(arg, prefix, len) == 0) {
+        *val = arg + len;
+        return true;
+    }
+    return false;
+}
+
+int main(int argc, char** argv) {
+    setbuf(stdout, NULL);
+    if (argc < 2) {
+        fprintf(stderr,
+            "usage: %s sft|bench --model=M.pufllm [--data=D.pufdata] [--out=O.pufllm]\n"
+            "  [--batch=2] [--seq=512] [--accum=4] [--steps=50] [--warmup=10]\n"
+            "  [--lr=2e-4] [--wd=0.01] [--grad-ckpt=1] [--lora-rank=0] [--lora-alpha=16]\n"
+            "  [--muon=0] [--muon-lr=0.02] [--ce-chunk=256] [--backend=auto|base|ampere]\n",
+            argv[0]);
+        return 1;
+    }
+    const char* mode = argv[1];
+    const char* model_path = "";
+    const char* data_path = "";
+    const char* out_path = "";
+    const char* tokens_csv = "";
+    int max_new = 32;
+    float temp = 0.0f;
+    LLMTrainConfig tc;
+    LLMLoRAConfig lc;
+    GRPOConfig gc;
+
+    for (int i = 2; i < argc; i++) {
+        const char* v = nullptr;
+        if (match_arg(argv[i], "--model=", &v)) model_path = v;
+        else if (match_arg(argv[i], "--data=", &v)) data_path = v;
+        else if (match_arg(argv[i], "--out=", &v)) out_path = v;
+        else if (match_arg(argv[i], "--tokens=", &v)) tokens_csv = v;
+        else if (match_arg(argv[i], "--max-new=", &v)) { max_new = atoi(v); gc.max_new = max_new; }
+        else if (match_arg(argv[i], "--temp=", &v)) { temp = (float)atof(v); gc.temperature = temp; }
+        else if (match_arg(argv[i], "--prompts=", &v)) gc.prompts_per_step = atoi(v);
+        else if (match_arg(argv[i], "--group=", &v)) gc.group_size = atoi(v);
+        else if (match_arg(argv[i], "--grpo-epochs=", &v)) gc.grpo_epochs = atoi(v);
+        else if (match_arg(argv[i], "--kl-coef=", &v)) gc.kl_coef = (float)atof(v);
+        else if (match_arg(argv[i], "--clip-eps=", &v)) gc.clip_eps = (float)atof(v);
+        else if (match_arg(argv[i], "--batch=", &v)) { tc.micro_batch_size = atoi(v); gc.train_micro_batch = atoi(v); }
+        else if (match_arg(argv[i], "--seq=", &v)) tc.seq_len = atoi(v);
+        else if (match_arg(argv[i], "--accum=", &v)) tc.grad_accum_steps = atoi(v);
+        else if (match_arg(argv[i], "--steps=", &v)) tc.total_steps = atoi(v);
+        else if (match_arg(argv[i], "--warmup=", &v)) tc.warmup_steps = atoi(v);
+        else if (match_arg(argv[i], "--log-interval=", &v)) tc.log_interval = atoi(v);
+        else if (match_arg(argv[i], "--lr=", &v)) tc.lr = (float)atof(v);
+        else if (match_arg(argv[i], "--wd=", &v)) tc.weight_decay = (float)atof(v);
+        else if (match_arg(argv[i], "--max-grad-norm=", &v)) tc.max_grad_norm = (float)atof(v);
+        else if (match_arg(argv[i], "--grad-ckpt=", &v)) tc.grad_checkpoint = atoi(v);
+        else if (match_arg(argv[i], "--lora-rank=", &v)) lc.rank = atoi(v);
+        else if (match_arg(argv[i], "--lora-alpha=", &v)) lc.alpha = (float)atof(v);
+        else if (match_arg(argv[i], "--muon=", &v)) tc.use_muon = atoi(v);
+        else if (match_arg(argv[i], "--muon-lr=", &v)) tc.muon_lr = (float)atof(v);
+        else if (match_arg(argv[i], "--ce-chunk=", &v)) tc.ce_chunk_tokens = atoi(v);
+        else if (match_arg(argv[i], "--backend=", &v)) snprintf(tc.backend, sizeof(tc.backend), "%s", v);
+        else {
+            fprintf(stderr, "Unknown arg: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    if (strcmp(mode, "sft") == 0) {
+        assert(model_path[0] && data_path[0]);
+        run_sft(model_path, data_path, out_path, tc, lc);
+    } else if (strcmp(mode, "bench") == 0) {
+        assert(model_path[0]);
+        run_bench(model_path, tc, lc);
+    } else if (strcmp(mode, "generate") == 0) {
+        assert(model_path[0] && tokens_csv[0]);
+        run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, (uint64_t)tc.seed, tc.backend);
+    } else if (strcmp(mode, "grpo") == 0) {
+        assert(model_path[0] && data_path[0]);
+        run_grpo(model_path, data_path, out_path, tc, lc, gc);
+    } else {
+        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo)\n", mode);
+        return 1;
+    }
+    return 0;
+}

@@ -8,6 +8,9 @@ ocean/osrs/data/
 
 # Build dir
 build/
+puffer_llm
+llm/cache/
+unsloth_compiled_cache/
 
 # hipified cuda extensions dir [HIP/ROCM]
 pufferlib/extensions/hip/
