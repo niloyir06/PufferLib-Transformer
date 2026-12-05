@@ -129,6 +129,8 @@ struct LLMTrainConfig {
     int   grad_checkpoint = 1;
     int   use_muon = 0;
     int   qlora = 0;
+    int   use_fp8 = 0;
+    int   ddp_sim = 0;
     int   ce_chunk_tokens = 512;
     int   use_cudagraphs = 1;
     int   gpus = 1;

@@ -1,5 +1,6 @@
 #pragma once
 #include "llm_nf4.cu"
+#include "llm_fp8.cu"
 
 // Unified Causal Transformer LLM (Llama-3 / Qwen2.5 / Qwen3 / SmolLM2)
 // Supports:
@@ -93,6 +94,8 @@ struct LLMModel {
     // Parameters
     LLMAllocator param_alloc;
     bool is_qlora = false;
+    bool use_fp8 = false;
+    LLMFP8Context fp8_ctx;
     llm_t* q_dequant_buf = nullptr; // Shared 1-matrix BF16/FP32 dequant scratch in QLoRA mode
     size_t q_dequant_elems = 0;
     llm_t* embed = nullptr;       // (V, H)
@@ -223,11 +226,15 @@ struct LLMModel {
         LLM_CUDA_CHECK(cudaMemcpy(rope_inv_freq, h_rope_inv_freq, (size_t)(d / 2) * sizeof(float), cudaMemcpyHostToDevice));
     }
 
-    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS OR 4-bit NF4 (fused W4A16 for small M, dequant+cuBLAS for large M)
+    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, FP8 E4M3, or 4-bit NF4
     void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
             int M, int Out, int In, cudaStream_t stream) const {
         if (!is_qlora) {
-            be->linear_fwd(X, W, Y, M, Out, In, stream);
+            if (use_fp8) {
+                fp8_ctx.linear_fwd_fp8(be, X, W, Y, M, Out, In, stream);
+            } else {
+                be->linear_fwd(X, W, Y, M, Out, In, stream);
+            }
             return;
         }
         if (M <= LLM_NF4_FUSED_MAX_B) {
@@ -236,6 +243,17 @@ struct LLMModel {
             launch_llm_nf4_dequant(q_dequant_buf, qW, stream);
             be->linear_fwd(X, q_dequant_buf, Y, M, Out, In, stream);
         }
+    }
+
+    // Contiguous trainable FP32 gradient buffer accessor (for single-call DDP AllReduce!)
+    float* grad_buffer_base() const {
+        if (lora_cfg.enabled()) return (float*)lora_grad_alloc.base;
+        return (float*)grad_alloc.base;
+    }
+
+    size_t grad_buffer_floats() const {
+        if (lora_cfg.enabled()) return lora_grad_alloc.total_bytes / sizeof(float);
+        return grad_alloc.total_bytes / sizeof(float);
     }
 
     void weight_linear_bwd_dx(const llm_t* dY, const llm_t* W, const LLMNF4Weight& qW, llm_t* dX,
@@ -355,7 +373,7 @@ struct LLMModel {
         }
     }
 
-    void init_train(int B, int T, int ce_chunk_tokens, bool ckpt, bool alloc_full_grads = true) {
+    void init_train(int B, int T, int ce_chunk_tokens, bool ckpt, bool alloc_full_grads = true, bool enable_fp8 = false) {
         max_B = B;
         max_T = T;
         ce_chunk = ce_chunk_tokens > 0 ? ce_chunk_tokens : 256;
@@ -367,6 +385,15 @@ struct LLMModel {
         int nh = cfg.num_heads, nkv = cfg.num_kv_heads, d = cfg.head_dim;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
         size_t N = (size_t)B * T;
+        if (enable_fp8 && !is_qlora) {
+            size_t max_act = N * (size_t)(F > H ? (F > q_dim ? F : q_dim) : (H > q_dim ? H : q_dim));
+            size_t max_w = (size_t)qkv_dim * H;
+            if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
+            if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
+            if ((size_t)H * F > max_w) max_w = (size_t)H * F;
+            fp8_ctx.init(be, max_act, max_w);
+            use_fp8 = true;
+        }
 
         if (alloc_full_grads) {
             grads = (LLMLayerGrads*)calloc(L, sizeof(LLMLayerGrads));
@@ -1089,6 +1116,7 @@ struct LLMModel {
     }
 
     void free_all() {
+        fp8_ctx.free_all();
         act_alloc.free_all();
         grad_alloc.free_all();
         lora_grad_alloc.free_all();

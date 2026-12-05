@@ -1,5 +1,6 @@
 #pragma once
 #include "llm_optim.cu"
+#include "llm_ddp.cu"
 #include <time.h>
 
 static constexpr uint32_t PUFDATA_MAGIC = 0x54444650u; // "PFDT"
@@ -177,21 +178,21 @@ static double eval_sft_shard(LLMModel& m, const SFTShard& ev, int B, int T,
     return valid_sum > 0.0 ? (loss_sum / valid_sum) : 0.0;
 }
 
-static void run_sft(const char* model_path, const char* data_path, const char* out_path,
-        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const char* eval_data_path = "",
-        const char* resume_path = "", const char* ckpt_out_path = "") {
+static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, const SFTShard& eval_shard,
+        bool has_eval, const char* model_path, const char* out_path,
+        const LLMTrainConfig& tc, const LLMLoRAConfig& lc,
+        const char* resume_path, const char* ckpt_out_path) {
+    int world_size = ddp ? ddp->world_size : 1;
+    int dev_id = ddp ? ddp->dev_ids[rank] : 0;
     LLMBackend be;
-    be.init(tc.backend, 0, true);
-
-    SFTShard shard;
-    shard.load(data_path);
-    SFTShard eval_shard;
-    bool has_eval = (eval_data_path && eval_data_path[0]);
-    if (has_eval) eval_shard.load(eval_data_path);
+    be.init(tc.backend, dev_id, rank == 0);
 
     int T = (tc.seq_len > 0 && tc.seq_len <= shard.seq_len) ? tc.seq_len : shard.seq_len;
     int B = tc.micro_batch_size;
     int N = B * T;
+    LLM_CHECK(tc.grad_accum_steps % world_size == 0,
+        "Multi-GPU DDP requires --accum to be divisible by --gpus");
+    int local_accum = tc.grad_accum_steps / world_size;
 
     uint32_t file_dtype = 0;
     LLMModelConfig cfg = LLMModel::read_header(model_path, &file_dtype);
@@ -201,7 +202,7 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
-    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled());
+    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(), tc.use_fp8 != 0);
 
     LLMOptimizer opt;
     size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
@@ -210,14 +211,17 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
-    const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
-    printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | ckpt=%d | cg=%d | shuf=%d | seed=%d | opt=%s\n",
-        model_path, cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads,
-        cfg.head_dim, cfg.vocab_size, mode_str, lc.rank,
-        tc.grad_checkpoint, tc.use_cudagraphs, tc.shuffle, tc.seed, tc.use_muon ? "Muon+AdamW" : "AdamW");
-    printf("[SFT] trainable=%.2fM | data=%d seqs (T=%d) | B=%d accum=%d (eff_tok=%d) | VRAM=%.2f GB\n",
-        (double)trainable / 1e6, shard.num_seqs, T, B, tc.grad_accum_steps,
-        B * T * tc.grad_accum_steps, used_gb);
+    if (rank == 0) {
+        const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
+        const char* fp8_str = m.use_fp8 ? (m.fp8_ctx.hw_fp8 ? "fp8_hw" : "fp8_qdq") : "bf16";
+        printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | prec=%s | gpus=%d | ckpt=%d | cg=%d | shuf=%d | seed=%d | opt=%s\n",
+            model_path, cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads,
+            cfg.head_dim, cfg.vocab_size, mode_str, lc.rank, fp8_str, world_size,
+            tc.grad_checkpoint, tc.use_cudagraphs, tc.shuffle, tc.seed, tc.use_muon ? "Muon+AdamW" : "AdamW");
+        printf("[SFT] trainable=%.2fM | data=%d seqs (T=%d) | B=%d accum=%d (local=%d, eff_tok=%d) | VRAM=%.2f GB\n",
+            (double)trainable / 1e6, shard.num_seqs, T, B, tc.grad_accum_steps, local_accum,
+            B * T * tc.grad_accum_steps, used_gb);
+    }
 
     cudaStream_t train_stream = nullptr;
     LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&train_stream, cudaStreamNonBlocking));
@@ -236,8 +240,9 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     LLM_CUDA_CHECK(cudaMemset(d_doc, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_pos, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_grad_scale, 0, sizeof(float)));
+    LLM_CUDA_CHECK(cudaStreamSynchronize(0));
 
-    size_t step_N = (size_t)tc.grad_accum_steps * N;
+    size_t step_N = (size_t)local_accum * N;
     int *h_tok = nullptr, *h_tgt = nullptr, *h_doc = nullptr, *h_pos = nullptr;
     float *h_msk = nullptr, *h_grad_scale = nullptr, *h_loss_sum = nullptr;
     LLM_CUDA_CHECK(cudaHostAlloc(&h_tok, step_N * sizeof(int), cudaHostAllocDefault));
@@ -248,9 +253,9 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     LLM_CUDA_CHECK(cudaHostAlloc(&h_grad_scale, sizeof(float), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_loss_sum, sizeof(float), cudaHostAllocDefault));
 
-    // Optional full-microstep CUDA Graph capture (includes doc_ids & pos_ids for zero-leakage packed SFT!)
+    // Optional full-microstep CUDA Graph capture (disabled in hardware FP8 descriptor mode)
     cudaGraphExec_t fwd_bwd_exec = nullptr;
-    if (tc.use_cudagraphs != 0) {
+    if (tc.use_cudagraphs != 0 && !(m.use_fp8 && m.fp8_ctx.hw_fp8)) {
         m.zero_grads(train_stream);
         LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));
         m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
@@ -277,8 +282,10 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     if (resume_path && resume_path[0]) {
         start_step = opt.load_checkpoint(resume_path, 0u, adapter_mode, lc, cfg,
             tc.use_muon != 0, &cursor, seq_perm, shard.num_seqs, &shuf_rng);
-        printf("[SFT] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
-            resume_path, start_step, tc.total_steps, opt.step_count, cursor);
+        if (rank == 0) {
+            printf("[SFT] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
+                resume_path, start_step, tc.total_steps, opt.step_count, cursor);
+        }
     }
 
     double t_start = llm_wall_time();
@@ -290,8 +297,10 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
         double ts0 = llm_wall_time();
 
         double total_valid = 0.0;
+        int loc_idx = 0;
         for (int a = 0; a < tc.grad_accum_steps; a++) {
-            size_t a_off = (size_t)a * N;
+            bool mine = ((a % world_size) == rank);
+            size_t a_off = (size_t)loc_idx * N;
             for (int b = 0; b < B; b++) {
                 if (cursor >= shard.num_seqs) {
                     cursor = 0;
@@ -300,15 +309,18 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
                 int sidx = seq_perm[cursor++];
                 const int* st = shard.targets + (size_t)sidx * shard.seq_len;
                 const float* sm = shard.mask + (size_t)sidx * shard.seq_len;
-                memcpy(h_tok + a_off + (size_t)b * T, shard.tokens + (size_t)sidx * shard.seq_len, T * sizeof(int));
-                memcpy(h_tgt + a_off + (size_t)b * T, st, T * sizeof(int));
-                memcpy(h_msk + a_off + (size_t)b * T, sm, T * sizeof(float));
-                memcpy(h_doc + a_off + (size_t)b * T, shard.doc_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
-                memcpy(h_pos + a_off + (size_t)b * T, shard.pos_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
+                if (mine) {
+                    memcpy(h_tok + a_off + (size_t)b * T, shard.tokens + (size_t)sidx * shard.seq_len, T * sizeof(int));
+                    memcpy(h_tgt + a_off + (size_t)b * T, st, T * sizeof(int));
+                    memcpy(h_msk + a_off + (size_t)b * T, sm, T * sizeof(float));
+                    memcpy(h_doc + a_off + (size_t)b * T, shard.doc_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
+                    memcpy(h_pos + a_off + (size_t)b * T, shard.pos_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
+                }
                 for (int t = 0; t < T; t++) {
                     if (st[t] >= 0 && sm[t] > 0.0f) total_valid += sm[t];
                 }
             }
+            if (mine) loc_idx++;
         }
         *h_grad_scale = total_valid > 0.0 ? (float)(1.0 / total_valid) : 0.0f;
 
@@ -316,7 +328,7 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
         LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_grad_scale, h_grad_scale, sizeof(float), cudaMemcpyHostToDevice, train_stream));
 
-        for (int a = 0; a < tc.grad_accum_steps; a++) {
+        for (int a = 0; a < local_accum; a++) {
             size_t a_off = (size_t)a * N;
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
@@ -330,6 +342,9 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
             }
         }
         LLM_CUDA_CHECK(cudaMemcpyAsync(h_loss_sum, m.loss_accum, sizeof(float), cudaMemcpyDeviceToHost, train_stream));
+        if (ddp && world_size > 1) {
+            ddp->allreduce_sum_f32(rank, m.grad_buffer_base(), m.grad_buffer_floats(), train_stream);
+        }
 
         float cur_lr = LLMOptimizer::cosine_lr(step, tc.warmup_steps, tc.total_steps, tc.lr, tc.min_lr_ratio);
         float cur_mlr = LLMOptimizer::cosine_lr(step, tc.warmup_steps, tc.total_steps, tc.muon_lr, tc.min_lr_ratio);
@@ -337,49 +352,57 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
             tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, train_stream);
         LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
 
+        double global_loss_sum = (ddp && world_size > 1)
+            ? ddp->allreduce_sum_f64(rank, (double)(*h_loss_sum))
+            : (double)(*h_loss_sum);
+
         double dt = llm_wall_time() - ts0;
         long step_toks = (long)N * tc.grad_accum_steps;
         if (step >= warmup_bench) {
             t_measured += dt;
             measured_tokens += step_toks;
         }
-        double mean_loss = total_valid > 0.0 ? ((double)(*h_loss_sum) / total_valid) : 0.0;
+        double mean_loss = total_valid > 0.0 ? (global_loss_sum / total_valid) : 0.0;
 
-        if (step == 0 || (step + 1) % tc.log_interval == 0 || step == tc.total_steps - 1) {
-            printf("step=%4d/%d | loss=%.4f | gnorm=%.3f | lr=%.2e | dt=%.1fms | tok/s=%.0f\n",
-                step + 1, tc.total_steps, mean_loss, gnorm, cur_lr, dt * 1000.0, (double)step_toks / dt);
-            fflush(stdout);
-        }
-        if (has_eval && tc.eval_interval > 0 && ((step + 1) % tc.eval_interval == 0 || step == tc.total_steps - 1)) {
-            double ev_loss = eval_sft_shard(m, eval_shard, B, T, d_tok, d_tgt, d_msk, d_doc, d_pos, train_stream);
-            printf("[EVAL] step=%4d/%d | eval_loss=%.4f\n", step + 1, tc.total_steps, ev_loss);
-            fflush(stdout);
-        }
-        if (tc.save_interval > 0 && (step + 1) % tc.save_interval == 0 && (step + 1) < tc.total_steps) {
-            char ckpt_path[512], state_path[528];
-            if (out_path && out_path[0]) snprintf(ckpt_path, sizeof(ckpt_path), "%s.step%d", out_path, step + 1);
-            else snprintf(ckpt_path, sizeof(ckpt_path), "ckpt_step%d.pufllm", step + 1);
-            snprintf(state_path, sizeof(state_path), "%s.pufckpt", ckpt_path);
-            printf("[SFT] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_path, state_path);
-            m.save_weights(ckpt_path);
-            opt.save_checkpoint(state_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
-                step + 1, cursor, seq_perm, shard.num_seqs, shuf_rng);
+        if (rank == 0) {
+            if (step == 0 || (step + 1) % tc.log_interval == 0 || step == tc.total_steps - 1) {
+                printf("step=%4d/%d | loss=%.4f | gnorm=%.3f | lr=%.2e | dt=%.1fms | tok/s=%.0f\n",
+                    step + 1, tc.total_steps, mean_loss, gnorm, cur_lr, dt * 1000.0, (double)step_toks / dt);
+                fflush(stdout);
+            }
+            if (has_eval && tc.eval_interval > 0 && ((step + 1) % tc.eval_interval == 0 || step == tc.total_steps - 1)) {
+                double ev_loss = eval_sft_shard(m, eval_shard, B, T, d_tok, d_tgt, d_msk, d_doc, d_pos, train_stream);
+                printf("[EVAL] step=%4d/%d | eval_loss=%.4f\n", step + 1, tc.total_steps, ev_loss);
+                fflush(stdout);
+            }
+            if (tc.save_interval > 0 && (step + 1) % tc.save_interval == 0 && (step + 1) < tc.total_steps) {
+                char ckpt_path[512], state_path[528];
+                if (out_path && out_path[0]) snprintf(ckpt_path, sizeof(ckpt_path), "%s.step%d", out_path, step + 1);
+                else snprintf(ckpt_path, sizeof(ckpt_path), "ckpt_step%d.pufllm", step + 1);
+                snprintf(state_path, sizeof(state_path), "%s.pufckpt", ckpt_path);
+                printf("[SFT] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_path, state_path);
+                m.save_weights(ckpt_path);
+                opt.save_checkpoint(state_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                    step + 1, cursor, seq_perm, shard.num_seqs, shuf_rng);
+            }
         }
     }
 
-    double total_wall = llm_wall_time() - t_start;
-    double steady_tps = t_measured > 0.0 ? ((double)measured_tokens / t_measured) : 0.0;
-    printf("[SFT DONE] total_time=%.2fs | steady_tok/s=%.0f | skipped=%d | VRAM=%.2f GB\n",
-        total_wall, steady_tps, opt.skipped_steps, used_gb);
+    if (rank == 0) {
+        double total_wall = llm_wall_time() - t_start;
+        double steady_tps = t_measured > 0.0 ? ((double)measured_tokens / t_measured) : 0.0;
+        printf("[SFT DONE] total_time=%.2fs | steady_tok/s=%.0f | skipped=%d | VRAM=%.2f GB\n",
+            total_wall, steady_tps, opt.skipped_steps, used_gb);
 
-    if (out_path && out_path[0]) {
-        printf("[SFT] Saving checkpoint (LoRA merged if active) -> %s\n", out_path);
-        m.save_weights(out_path);
-    }
-    if (ckpt_out_path && ckpt_out_path[0]) {
-        printf("[SFT] Saving resumable optimizer state -> %s\n", ckpt_out_path);
-        opt.save_checkpoint(ckpt_out_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
-            tc.total_steps, cursor, seq_perm, shard.num_seqs, shuf_rng);
+        if (out_path && out_path[0]) {
+            printf("[SFT] Saving checkpoint (LoRA merged if active) -> %s\n", out_path);
+            m.save_weights(out_path);
+        }
+        if (ckpt_out_path && ckpt_out_path[0]) {
+            printf("[SFT] Saving resumable optimizer state -> %s\n", ckpt_out_path);
+            opt.save_checkpoint(ckpt_out_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                tc.total_steps, cursor, seq_perm, shard.num_seqs, shuf_rng);
+        }
     }
 
     free(seq_perm);
@@ -391,7 +414,34 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk); cudaFree(d_doc); cudaFree(d_pos); cudaFree(d_grad_scale);
     opt.destroy();
     m.free_all();
+    be.destroy();
+}
+
+static void run_sft(const char* model_path, const char* data_path, const char* out_path,
+        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const char* eval_data_path = "",
+        const char* resume_path = "", const char* ckpt_out_path = "") {
+    SFTShard shard;
+    shard.load(data_path);
+    SFTShard eval_shard;
+    bool has_eval = (eval_data_path && eval_data_path[0]);
+    if (has_eval) eval_shard.load(eval_data_path);
+
+    if (tc.gpus <= 1) {
+        run_sft_worker(0, nullptr, shard, eval_shard, has_eval, model_path, out_path, tc, lc, resume_path, ckpt_out_path);
+    } else {
+        LLMDDPGroup ddp;
+        ddp.init(tc.gpus, tc.ddp_sim != 0);
+        std::vector<std::thread> workers;
+        workers.reserve(tc.gpus);
+        for (int r = 0; r < tc.gpus; r++) {
+            workers.emplace_back([&, r]() {
+                run_sft_worker(r, &ddp, shard, eval_shard, has_eval, model_path, out_path, tc, lc, resume_path, ckpt_out_path);
+            });
+        }
+        for (auto& th : workers) th.join();
+        ddp.destroy();
+    }
+
     shard.free_all();
     if (has_eval) eval_shard.free_all();
-    be.destroy();
 }

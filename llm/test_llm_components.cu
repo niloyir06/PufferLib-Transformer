@@ -535,6 +535,95 @@ static void cmd_nf4_kernel_test() {
     printf("[PASS] nf4_kernel_test\n");
 }
 
+// 8. Ada/Hopper FP8 (E4M3) dynamic scaling, quant/dequant SQNR, edge cases, and FP8 GEMM parity!
+static void cmd_fp8_test() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+    const int M = 64, Out = 256, In = 512;
+    size_t x_n = (size_t)M * In, w_n = (size_t)Out * In, y_n = (size_t)M * Out;
+
+    LLMFP8Context ctx;
+    ctx.init(&be, x_n, w_n);
+
+    uint64_t rng = 987654321ULL;
+    auto next_norm = [&]() -> float {
+        auto u = [&]() {
+            rng += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = rng;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            return ((float)((z >> 40) & 0xFFFFFFu) + 1.0f) / (float)0x1000001u;
+        };
+        return sqrtf(-2.0f * logf(u())) * cosf(6.2831853f * u());
+    };
+
+    llm_t *h_x = (llm_t*)malloc(x_n * sizeof(llm_t));
+    llm_t *h_w = (llm_t*)malloc(w_n * sizeof(llm_t));
+    for (size_t i = 0; i < x_n; i++) h_x[i] = llm_from_f32(next_norm() * 0.5f);
+    for (size_t i = 0; i < w_n; i++) h_w[i] = llm_from_f32(next_norm() * 0.05f);
+
+    llm_t *d_x = nullptr, *d_w = nullptr, *d_y_fp8 = nullptr, *d_y_ref = nullptr, *d_deq = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_x, x_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_w, w_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_y_fp8, y_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_y_ref, y_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_deq, w_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_x, h_x, x_n * sizeof(llm_t), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_w, h_w, w_n * sizeof(llm_t), cudaMemcpyHostToDevice));
+
+    // 1. E4M3 Quantize -> Dequantize SQNR
+    LLMFP8Context::quantize_tensor(ctx.qb, ctx.sc_b, d_w, w_n, 0);
+    llm_fp8_dequantize_e4m3_kernel<<<(int)((w_n + 255) / 256), 256>>>(d_deq, ctx.qb, ctx.sc_b, w_n);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    llm_t* h_deq = (llm_t*)malloc(w_n * sizeof(llm_t));
+    LLM_CUDA_CHECK(cudaMemcpy(h_deq, d_deq, w_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    double sig = 0.0, err = 0.0;
+    for (size_t i = 0; i < w_n; i++) {
+        double a = llm_to_f32(h_w[i]), b = llm_to_f32(h_deq[i]);
+        LLM_CHECK(isfinite(b), "FP8 dequant produced non-finite value!");
+        sig += a * a; err += (a - b) * (a - b);
+    }
+    double sqnr = 10.0 * log10(sig / (err + 1e-18));
+    LLM_CHECK(sqnr > 22.0, "FP8 E4M3 SQNR too low!");
+
+    // 2. All-zero edge case (must not divide by zero or produce NaN!)
+    LLM_CUDA_CHECK(cudaMemset(d_deq, 0, w_n * sizeof(llm_t)));
+    LLMFP8Context::quantize_tensor(ctx.qb, ctx.sc_b, d_deq, w_n, 0);
+    llm_fp8_dequantize_e4m3_kernel<<<(int)((w_n + 255) / 256), 256>>>(d_deq, ctx.qb, ctx.sc_b, w_n);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CUDA_CHECK(cudaMemcpy(h_deq, d_deq, w_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < w_n; i++) {
+        float b = llm_to_f32(h_deq[i]);
+        LLM_CHECK(b == 0.0f && isfinite(b), "FP8 all-zero edge case failed!");
+    }
+
+    // 3. FP8 Linear Forward vs BF16/FP32 cuBLAS reference
+    ctx.linear_fwd_fp8(&be, d_x, d_w, d_y_fp8, M, Out, In, 0);
+    be.linear_fwd(d_x, d_w, d_y_ref, M, Out, In, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    llm_t* h_yf = (llm_t*)malloc(y_n * sizeof(llm_t));
+    llm_t* h_yr = (llm_t*)malloc(y_n * sizeof(llm_t));
+    LLM_CUDA_CHECK(cudaMemcpy(h_yf, d_y_fp8, y_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    LLM_CUDA_CHECK(cudaMemcpy(h_yr, d_y_ref, y_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    double dot = 0.0, nf = 0.0, nr = 0.0;
+    for (size_t i = 0; i < y_n; i++) {
+        double a = llm_to_f32(h_yf[i]), b = llm_to_f32(h_yr[i]);
+        LLM_CHECK(isfinite(a), "FP8 GEMM produced non-finite output!");
+        dot += a * b; nf += a * a; nr += b * b;
+    }
+    double cosv = dot / (sqrt(nf * nr) + 1e-18);
+    LLM_CHECK(cosv > 0.996, "FP8 linear forward cosine similarity too low!");
+    printf("  [PASS FP8 E4M3 (%s)] SQNR=%.2f dB | all-zero finite | GEMM cos=%.6f\n",
+        ctx.hw_fp8 ? "hw_cublasLt" : "sw_qdq", sqnr, cosv);
+
+    free(h_x); free(h_w); free(h_deq); free(h_yf); free(h_yr);
+    cudaFree(d_x); cudaFree(d_w); cudaFree(d_y_fp8); cudaFree(d_y_ref); cudaFree(d_deq);
+    ctx.free_all();
+    be.destroy();
+    printf("[PASS] fp8_test\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -556,6 +645,8 @@ int main(int argc, char** argv) {
         cmd_topk_topp_test();
     } else if (strcmp(argv[1], "nf4_kernel") == 0) {
         cmd_nf4_kernel_test();
+    } else if (strcmp(argv[1], "fp8_test") == 0) {
+        cmd_fp8_test();
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }

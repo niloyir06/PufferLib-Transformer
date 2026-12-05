@@ -222,6 +222,9 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--lora-rank=", &v)) lc.rank = atoi(v);
         else if (match_arg(argv[i], "--lora-alpha=", &v)) lc.alpha = (float)atof(v);
         else if (match_arg(argv[i], "--qlora=", &v)) tc.qlora = atoi(v);
+        else if (match_arg(argv[i], "--fp8=", &v)) tc.use_fp8 = atoi(v);
+        else if (match_arg(argv[i], "--gpus=", &v)) tc.gpus = atoi(v);
+        else if (match_arg(argv[i], "--ddp-sim=", &v)) tc.ddp_sim = atoi(v);
         else if (match_arg(argv[i], "--muon=", &v)) tc.use_muon = atoi(v);
         else if (match_arg(argv[i], "--muon-lr=", &v)) tc.muon_lr = (float)atof(v);
         else if (match_arg(argv[i], "--ce-chunk=", &v)) tc.ce_chunk_tokens = atoi(v);
