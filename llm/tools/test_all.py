@@ -481,6 +481,168 @@ def test_gsm8k_verifier():
     print()
 
 
+def test_qlora_nf4_end_to_end():
+    print("=== [Test 10] 4-bit NF4 QLoRA Kernels, Gradient Parity, W4A16 Decode, and Merge Round-Trip ===")
+    # 1. Direct CUDA NF4 quant/dequant + fused W4A16 GEMV vs dequant+cuBLAS in both FP32 & BF16!
+    subprocess.run([COMP_F32, "nf4_kernel"], check=True)
+    subprocess.run([COMP_BF16, "nf4_kernel"], check=True)
+
+    # 2. Exact QLoRA gradient parity (all 14 A/B tensors/layer, ckpt=0 & ckpt=1) vs PyTorch on dequantized NF4 weights!
+    torch.manual_seed(1010)
+    c = Qwen2Config(
+        vocab_size=256, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=128, rms_norm_eps=1e-6, rope_theta=1000000.0,
+        tie_word_embeddings=True,
+    )
+    orig_model = Qwen2ForCausalLM(c).to(torch.bfloat16).eval()
+    B, T, rank, alpha = 2, 16, 8, 16.0
+    scale = alpha / rank
+    rng = np.random.default_rng(1010)
+    toks = rng.integers(0, c.vocab_size, size=(B, T), dtype=np.int32)
+    tgts = np.full((B, T), -100, dtype=np.int32); tgts[:, :-1] = toks[:, 1:]
+    msks = np.ones((B, T), dtype=np.float32); msks[:, -1] = 0.0
+
+    with tempfile.TemporaryDirectory() as td:
+        hf_base_dir = os.path.join(td, "hf_base")
+        nf4_puf = os.path.join(td, "model_nf4.pufllm")
+        hf_deq_dir = os.path.join(td, "hf_deq")
+        bat_p = os.path.join(td, "bat.bin")
+        lora_p = os.path.join(td, "lora.bin")
+        out_p = os.path.join(td, "out.bin")
+
+        orig_model.save_pretrained(hf_base_dir)
+        export_model_obj(orig_model, nf4_puf, dtype="nf4")
+        # Re-import NF4 -> HF so PyTorch reference runs on the EXACT dequantized NF4 base weights!
+        import_pufllm_to_hf(nf4_puf, hf_base_dir, hf_deq_dir)
+        deq_model = AutoModelForCausalLM.from_pretrained(hf_deq_dir, dtype=torch.float32).eval()
+
+        # Build PyTorch LoRA reference on deq_model
+        lora_inits = []
+        lora_params = []
+        for l in range(c.num_hidden_layers):
+            lay = deq_model.model.layers[l]
+            specs = [
+                ("q_proj", lay.self_attn.q_proj), ("k_proj", lay.self_attn.k_proj),
+                ("v_proj", lay.self_attn.v_proj), ("o_proj", lay.self_attn.o_proj),
+                ("gate_proj", lay.mlp.gate_proj), ("up_proj", lay.mlp.up_proj),
+                ("down_proj", lay.mlp.down_proj),
+            ]
+            for nm, lin in specs:
+                out_d, in_d = lin.weight.shape
+                A_np = (rng.standard_normal((rank, in_d)) * 0.05).astype(np.float32)
+                B_np = (rng.standard_normal((out_d, rank)) * 0.05).astype(np.float32)
+                A_t = torch.nn.Parameter(torch.tensor(A_np))
+                B_t = torch.nn.Parameter(torch.tensor(B_np))
+                lora_inits.append((A_np, B_np))
+                lora_params.append((f"L{l}.{nm}.A", A_t))
+                lora_params.append((f"L{l}.{nm}.B", B_t))
+                orig_fwd = lin.forward
+                def make_fwd(of, a_p, b_p, sc):
+                    return lambda x: of(x) + F.linear(F.linear(x, a_p), b_p) * sc
+                lin.forward = make_fwd(orig_fwd, A_t, B_t, scale)
+
+        inp_t = torch.tensor(toks, dtype=torch.long)
+        tgt_t = torch.tensor(tgts, dtype=torch.long)
+        msk_t = torch.tensor(msks, dtype=torch.float32)
+        logits_ref = deq_model(input_ids=inp_t, use_cache=False).logits
+        ce = F.cross_entropy(logits_ref.view(-1, c.vocab_size), tgt_t.view(-1), ignore_index=-100, reduction="none")
+        loss_ref = (ce * msk_t.view(-1)).sum() / msk_t.sum()
+        loss_ref.backward()
+        ref_loss_val = float(loss_ref.item())
+
+        with open(bat_p, "wb") as bf:
+            bf.write(struct.pack("<3i", B, T, 16))
+            bf.write(toks.tobytes()); bf.write(tgts.tobytes()); bf.write(msks.tobytes())
+        with open(lora_p, "wb") as lf:
+            for A_np, B_np in lora_inits:
+                lf.write(A_np.tobytes()); lf.write(B_np.tobytes())
+
+        for mode_tag, comp_bin, backend, ckpt, rtol, atol, min_cos in [
+            ("FP32/qlora_base_ckpt0", COMP_F32, "base", 0, 5e-4, 5e-4, 0.9999),
+            ("BF16/qlora_ampere_ckpt0", COMP_BF16, "ampere", 0, 5e-2, 5e-2, 0.999),
+            ("BF16/qlora_ampere_ckpt1", COMP_BF16, "ampere", 1, 5e-2, 5e-2, 0.999),
+        ]:
+            subprocess.run([comp_bin, "lora_parity", nf4_puf, bat_p, lora_p, out_p, backend, str(ckpt), str(rank), str(alpha)], check=True)
+            with open(out_p, "rb") as of:
+                got_loss = struct.unpack("<f", of.read(4))[0]
+                rest = np.frombuffer(of.read(), dtype=np.float32)
+            loss_rel = abs(got_loss - ref_loss_val) / max(abs(ref_loss_val), 1e-6)
+            assert loss_rel <= (5e-4 if "FP32" in mode_tag else 3e-3), f"[{mode_tag}] loss mismatch {got_loss} vs {ref_loss_val}"
+            off = 0
+            errs = {}
+            for pname, p_t in lora_params:
+                ref_g = p_t.grad.detach().numpy()
+                got_g = rest[off : off + ref_g.size].reshape(ref_g.shape)
+                off += ref_g.size
+                test_llm_parity.check_tensor(pname, got_g, ref_g, rtol, atol, errs, min_cos)
+            worst = max(errs, key=lambda k: errs[k][1])
+            print(f"  [PASS {mode_tag}] loss_rel={loss_rel:.2e} | worst={worst}: rel={errs[worst][1]:.2e} cos={errs[worst][2]:.5f}")
+
+        # 3. Fused W4A16 greedy generation parity vs HF on dequantized NF4 model (uses CUDA-graphed W4A16 decode!)
+        deq_gen = AutoModelForCausalLM.from_pretrained(hf_deq_dir, dtype=torch.float32).eval()
+        p0 = rng.integers(10, 200, size=6, dtype=np.int32)
+        p1 = rng.integers(10, 200, size=10, dtype=np.int32)
+        P_len = 10
+        prompts = np.zeros((2, P_len), dtype=np.int32)
+        prompts[0, 4:] = p0; prompts[1, :] = p1
+        pstarts = np.array([4, 0], dtype=np.int32)
+        ref0 = deq_gen.generate(torch.tensor(p0[None, :], dtype=torch.long), max_new_tokens=16, do_sample=False, pad_token_id=0)[0, len(p0):].numpy()
+        ref1 = deq_gen.generate(torch.tensor(p1[None, :], dtype=torch.long), max_new_tokens=16, do_sample=False, pad_token_id=0)[0, len(p1):].numpy()
+        gin_p = os.path.join(td, "gin.bin"); gout_p = os.path.join(td, "gout.bin")
+        with open(gin_p, "wb") as f:
+            f.write(struct.pack("<2i", 2, P_len))
+            f.write(prompts.tobytes()); f.write(pstarts.tobytes())
+        subprocess.run([COMP_F32, "gen_leftpad", nf4_puf, gin_p, gout_p, "16", "0.0", "42", "-1", "base"], check=True)
+        got = np.fromfile(gout_p, dtype=np.int32).reshape(2, 16)
+        assert np.array_equal(got[0], ref0) and np.array_equal(got[1], ref1), f"W4A16 decode mismatch!\ngot={got}\nref0={ref0}\nref1={ref1}"
+        print("  [PASS W4A16 Decode] 16/16 exact greedy match on BOTH left-padded & unpadded NF4 prompts!")
+
+        # 4. QLoRA SFT training -> merged BF16 .pufllm -> HF safetensors round-trip (and --qlora=1 on-the-fly BF16->NF4!)
+        nseq, Ts = 8, 64
+        stoks = rng.integers(0, c.vocab_size, size=(nseq, Ts), dtype=np.int32)
+        stgts = np.full((nseq, Ts), -100, dtype=np.int32); stgts[:, :-1] = stoks[:, 1:]
+        smsks = np.ones((nseq, Ts), dtype=np.float32); smsks[:, -1] = 0.0
+        sdocs = np.zeros((nseq, Ts), dtype=np.int32)
+        sposs = np.tile(np.arange(Ts, dtype=np.int32), (nseq, 1))
+        data_p = os.path.join(td, "qdata.pufdata")
+        with open(data_p, "wb") as fp:
+            fp.write(struct.pack("<4I", 0x54444650, 2, nseq, Ts))
+            fp.write(stoks.tobytes()); fp.write(stgts.tobytes()); fp.write(smsks.tobytes())
+            fp.write(sdocs.tobytes()); fp.write(sposs.tobytes())
+        merged_puf = os.path.join(td, "qlora_merged.pufllm")
+        hf_merged = os.path.join(td, "hf_qlora_merged")
+        res = subprocess.run([
+            PUFFER_LLM, "sft", f"--model={nf4_puf}", f"--data={data_p}", f"--eval-data={data_p}",
+            f"--out={merged_puf}", "--batch=2", f"--seq={Ts}", "--accum=2", "--steps=10", "--warmup=1",
+            "--lr=5e-3", "--lora-rank=8", "--lora-alpha=16", "--grad-ckpt=0", "--cudagraphs=1",
+            "--seed=99", "--shuffle=1", "--eval-interval=5", "--log-interval=5",
+        ], check=True, capture_output=True, text=True)
+        assert "QLoRA-NF4" in res.stdout, "Expected QLoRA-NF4 mode log!"
+        eval_lines = [ln for ln in res.stdout.splitlines() if "[EVAL]" in ln]
+        puf_ev = float(eval_lines[-1].split("eval_loss=")[1].strip())
+        import_pufllm_to_hf(merged_puf, hf_base_dir, hf_merged)
+        reloaded = AutoModelForCausalLM.from_pretrained(hf_merged, dtype=torch.float32).eval()
+        with torch.no_grad():
+            inp = torch.tensor(stoks, dtype=torch.long)
+            tgt = torch.tensor(stgts, dtype=torch.long)
+            l_base = float(F.cross_entropy(deq_gen(inp).logits.view(-1, c.vocab_size), tgt.view(-1), ignore_index=-100).item())
+            l_merged = float(F.cross_entropy(reloaded(inp).logits.view(-1, c.vocab_size), tgt.view(-1), ignore_index=-100).item())
+        assert l_merged < l_base - 0.2, f"QLoRA merged model didn't train: base={l_base:.4f}, merged={l_merged:.4f}"
+        assert abs(l_merged - puf_ev) < 0.02, f"QLoRA merged HF loss {l_merged:.4f} != live eval {puf_ev:.4f}"
+
+        # Also test on-the-fly --qlora=1 loading a standard BF16 .pufllm!
+        bf16_puf = os.path.join(td, "model_bf16.pufllm")
+        export_model_obj(orig_model, bf16_puf, dtype="bf16")
+        res2 = subprocess.run([
+            PUFFER_LLM, "sft", f"--model={bf16_puf}", f"--data={data_p}", "--qlora=1",
+            "--batch=2", f"--seq={Ts}", "--accum=2", "--steps=3", "--warmup=1",
+            "--lr=5e-3", "--lora-rank=8", "--lora-alpha=16", "--grad-ckpt=0", "--cudagraphs=1",
+        ], check=True, capture_output=True, text=True)
+        assert "QLoRA-NF4" in res2.stdout, "Expected QLoRA-NF4 mode with --qlora=1 on BF16 file!"
+        print(f"  [PASS QLoRA Merge + On-the-Fly BF16->NF4] base={l_base:.4f} -> live_QLoRA={puf_ev:.4f} == merged_HF={l_merged:.4f}!\n")
+
+
 def main():
     print("================ PUFFERLIB-LLM FULL AUTOMATED TEST SUITE ================\n")
     test_llm_parity.main()
@@ -491,7 +653,8 @@ def main():
     test_generation_leftpad_and_rng()
     test_lora_merge_hf_roundtrip_and_ndebug()
     test_gsm8k_verifier()
-    print("================ ALL 9 AUTOMATED TEST GROUPS PASSED! ================")
+    test_qlora_nf4_end_to_end()
+    print("================ ALL 10 AUTOMATED TEST GROUPS PASSED! ================")
 
 
 if __name__ == "__main__":

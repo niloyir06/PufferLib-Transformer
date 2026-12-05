@@ -7,7 +7,7 @@
 
 static void run_generate_cli(const char* model_path, const char* tokens_csv,
         int B, int max_new, float temp, int top_k, float top_p, uint64_t seed,
-        const char* backend_name, bool use_cudagraphs) {
+        const char* backend_name, bool use_cudagraphs, bool qlora_flag) {
     // Parse comma-separated prompt token IDs
     int prompt_ids[2048];
     int P_len = 0;
@@ -22,9 +22,11 @@ static void run_generate_cli(const char* model_path, const char* tokens_csv,
 
     LLMBackend be;
     be.init(backend_name, 0, true);
-    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(model_path, &file_dtype);
+    bool use_qlora = qlora_flag || (file_dtype == PUFLLM_DTYPE_NF4);
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
 
     LLMGenerator gen;
@@ -57,9 +59,12 @@ static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LL
     be.init(tc.backend, 0, true);
 
     int B = tc.micro_batch_size, T = tc.seq_len, N = B * T;
-    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(model_path, &file_dtype);
+    bool use_qlora = (tc.qlora != 0) || (file_dtype == PUFLLM_DTYPE_NF4);
+    LLM_CHECK(!use_qlora || lc.enabled(), "bench QLoRA requires --lora-rank > 0");
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
     m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled());
@@ -130,7 +135,7 @@ static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LL
     LLM_CUDA_CHECK(cudaStreamSynchronize(bench_stream));
     double dt = (llm_wall_time() - t0) / iters;
     printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d | cg=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
-        be.name, lc.enabled() ? "LoRA" : "Full", lc.rank, tc.grad_checkpoint, tc.use_cudagraphs,
+        be.name, use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full"), lc.rank, tc.grad_checkpoint, tc.use_cudagraphs,
         B, T, (double)trainable / 1e6, used_gb, dt * 1000.0, (double)N / dt);
 
     if (bench_exec) cudaGraphExecDestroy(bench_exec);
@@ -212,6 +217,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--cudagraphs=", &v)) tc.use_cudagraphs = atoi(v);
         else if (match_arg(argv[i], "--lora-rank=", &v)) lc.rank = atoi(v);
         else if (match_arg(argv[i], "--lora-alpha=", &v)) lc.alpha = (float)atof(v);
+        else if (match_arg(argv[i], "--qlora=", &v)) tc.qlora = atoi(v);
         else if (match_arg(argv[i], "--muon=", &v)) tc.use_muon = atoi(v);
         else if (match_arg(argv[i], "--muon-lr=", &v)) tc.muon_lr = (float)atof(v);
         else if (match_arg(argv[i], "--ce-chunk=", &v)) tc.ce_chunk_tokens = atoi(v);
@@ -231,13 +237,14 @@ int main(int argc, char** argv) {
     } else if (strcmp(mode, "generate") == 0) {
         LLM_CHECK(model_path[0] && tokens_csv[0], "generate requires --model and --tokens");
         run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, top_k, top_p,
-            (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0);
+            (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
     } else if (strcmp(mode, "grpo") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
         run_grpo(model_path, data_path, out_path, tc, lc, gc);
     } else if (strcmp(mode, "eval_gsm8k") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
-        run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit, tc.backend, tc.use_cudagraphs != 0);
+        run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit,
+            tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
     } else {
         fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k)\n", mode);
         return 1;

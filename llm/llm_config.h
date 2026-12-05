@@ -93,10 +93,14 @@ struct LLMModelConfig {
     int group_size() const { return num_heads / num_kv_heads; }
 };
 
+static constexpr uint32_t PUFLLM_DTYPE_FP32 = 0u;
+static constexpr uint32_t PUFLLM_DTYPE_BF16 = 1u;
+static constexpr uint32_t PUFLLM_DTYPE_NF4  = 2u;
+
 struct LLMFileHeader {
     uint32_t magic;
     uint32_t version;
-    uint32_t dtype;      // 0 = fp32, 1 = bf16
+    uint32_t dtype;      // 0 = fp32, 1 = bf16, 2 = nf4 (4-bit linear weights + bf16 norms/embed)
     uint32_t reserved;
     LLMModelConfig cfg;
 };
@@ -124,6 +128,7 @@ struct LLMTrainConfig {
     int   warmup_steps = 20;
     int   grad_checkpoint = 1;
     int   use_muon = 0;
+    int   qlora = 0;
     int   ce_chunk_tokens = 512;
     int   use_cudagraphs = 1;
     int   gpus = 1;

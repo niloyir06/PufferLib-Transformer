@@ -769,7 +769,7 @@ struct LLMGenerator {
             llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
 
             launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream);
-            m->be->linear_fwd(pf_u, w.w_qkv, pf_qkv, N, qkv_dim, H, stream);
+            m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream);
             if (do_lora) {
                 m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_dim, kv_dim, stream);
             }
@@ -806,16 +806,16 @@ struct LLMGenerator {
                     pf_o, pf_tmp_o, B, nh, P_len, d);
             }
 
-            m->be->linear_fwd(pf_o, w.w_o, pf_tmph, N, H, q_dim, stream);
+            m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream);
             if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
             launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream);
 
-            m->be->linear_fwd(pf_u, w.w_gate_up, pf_fpre, N, 2 * F, H, stream);
+            m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream);
             if (do_lora) {
                 m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
-            m->be->linear_fwd(pf_fact, w.w_down, pf_tmph, N, H, F, stream);
+            m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream);
             if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N * H);
         }
@@ -850,7 +850,7 @@ struct LLMGenerator {
             llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
 
             launch_llm_rmsnorm_fwd(u1, nullptr, x_cur, w.norm1, B, H, c.rms_norm_eps, stream);
-            m->be->linear_fwd(u1, w.w_qkv, qkv, B, qkv_dim, H, stream);
+            m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream);
             if (do_lora) {
                 m->lora_qkv_fwd(u1, m->lora[l], pf_lora_tmp, qkv, B, H, q_dim, kv_dim, stream);
             }
@@ -870,16 +870,16 @@ struct LLMGenerator {
                     o_flat, part_acc, part_ml, B, nh, d, S);
             }
 
-            m->be->linear_fwd(o_flat, w.w_o, tmp_h, B, H, q_dim, stream);
+            m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream);
             if (do_lora) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
             launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream);
 
-            m->be->linear_fwd(u2, w.w_gate_up, ffn_pre, B, 2 * F, H, stream);
+            m->weight_linear_fwd(u2, w.w_gate_up, w.q_gate_up, ffn_pre, B, 2 * F, H, stream);
             if (do_lora) {
                 m->lora_gu_fwd(u2, m->lora[l], pf_lora_tmp, ffn_pre, B, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(B, F), LLM_BLOCK_SIZE, 0, stream>>>(ffn_act, ffn_pre, B, F);
-            m->be->linear_fwd(ffn_act, w.w_down, tmp_h, B, H, F, stream);
+            m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream);
             if (do_lora) lora_fwd_gen(ffn_act, m->lora[l].Ad, m->lora[l].Bd, tmp_h, B, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, x_mid, tmp_h, (long)B * H);
         }

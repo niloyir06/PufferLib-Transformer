@@ -13,6 +13,70 @@ PUFLLM_MAGIC = 0x4D4C4650  # "PFLM"
 PUFLLM_VERSION = 2
 SUPPORTED_MODEL_TYPES = {"llama", "qwen2", "qwen3"}
 
+NF4_BLOCK = 64
+NF4_LUT = torch.tensor(
+    [
+        -1.0,
+        -0.6961928009986877,
+        -0.5250730514526367,
+        -0.39491748809814453,
+        -0.28444138169288635,
+        -0.18477343022823334,
+        -0.09105003625154495,
+        0.0,
+        0.07958029955625534,
+        0.16093020141124725,
+        0.24611230194568634,
+        0.33791524171829224,
+        0.44070982933044434,
+        0.5626170039176941,
+        0.7229568362236023,
+        1.0,
+    ],
+    dtype=torch.float32,
+)
+NF4_MID = 0.5 * (NF4_LUT[:-1] + NF4_LUT[1:])
+
+
+def quantize_nf4_tensor(t):
+    """Exact PyTorch equivalent of llm_nf4_quantize_kernel (blocksize=64, FP32 absmax scale)."""
+    x = t.detach().to(torch.float32).contiguous()
+    assert x.numel() % NF4_BLOCK == 0, f"NF4 tensor numel {x.numel()} not divisible by {NF4_BLOCK}"
+    dev = x.device
+    blks = x.view(-1, NF4_BLOCK)
+    scales = blks.abs().amax(dim=-1)  # (num_blocks,)
+    inv = torch.where(scales > 0, 1.0 / scales, torch.zeros_like(scales))
+    norm = blks * inv.unsqueeze(-1)
+    # Match C++ `x >= c_nf4_mid[i]` -> bucketize with right=True
+    codes = torch.bucketize(norm, NF4_MID.to(dev), right=True).to(torch.uint8)
+    codes = codes.view(-1, 2)
+    packed = (codes[:, 0] | (codes[:, 1] << 4)).cpu().contiguous()
+    return packed, scales.cpu().contiguous()
+
+
+def dequantize_nf4_tensor(packed_u8, scales_f32, shape):
+    packed = packed_u8.to(torch.int64)
+    lo = packed & 0xF
+    hi = (packed >> 4) & 0xF
+    codes = torch.stack([lo, hi], dim=-1).view(-1, NF4_BLOCK)
+    vals = NF4_LUT[codes] * scales_f32.view(-1, 1)
+    return vals.view(*shape).to(torch.bfloat16).contiguous()
+
+
+def write_nf4_tensor(fp, t):
+    packed, scales = quantize_nf4_tensor(t)
+    fp.write(packed.numpy().tobytes())
+    fp.write(scales.numpy().tobytes())
+
+
+def read_nf4_tensor(fp, shape):
+    n = 1
+    for s in shape:
+        n *= s
+    packed = torch.frombuffer(bytearray(fp.read(n // 2)), dtype=torch.uint8).clone()
+    scales = torch.frombuffer(bytearray(fp.read((n // NF4_BLOCK) * 4)), dtype=torch.float32).clone()
+    return dequantize_nf4_tensor(packed, scales, shape)
+
 
 def pack_header(cfg_dict, dtype_code):
     # Matches LLMFileHeader + LLMModelConfig in llm/llm_config.h
@@ -131,7 +195,8 @@ def validate_supported_model(model, hf_cfg, sd):
 
 
 def export_model_obj(model, out_path, dtype="bf16"):
-    dtype_code = 0 if dtype == "fp32" else 1
+    dtype_code = {"fp32": 0, "bf16": 1, "nf4": 2}[dtype]
+    nonlin_code = 1 if dtype_code == 2 else dtype_code
     sd = model.state_dict()
     inv_freq = validate_supported_model(model, model.config, sd)
     cfg = extract_hf_config(model.config, sd)
@@ -139,35 +204,41 @@ def export_model_obj(model, out_path, dtype="bf16"):
         raise ValueError(
             f"RoPE inv_freq length {inv_freq.numel()} != head_dim//2 ({cfg['head_dim'] // 2})"
         )
+    def write_lin(fp, t):
+        if dtype_code == 2:
+            write_nf4_tensor(fp, t)
+        else:
+            write_tensor(fp, t, dtype_code)
+
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as fp:
         fp.write(pack_header(cfg, dtype_code))
         fp.write(inv_freq.numpy().tobytes())
-        write_tensor(fp, sd["model.embed_tokens.weight"], dtype_code)
+        write_tensor(fp, sd["model.embed_tokens.weight"], nonlin_code)
         for l in range(cfg["num_layers"]):
             p = f"model.layers.{l}"
-            write_tensor(fp, sd[f"{p}.input_layernorm.weight"], dtype_code)
+            write_tensor(fp, sd[f"{p}.input_layernorm.weight"], nonlin_code)
             wq = sd[f"{p}.self_attn.q_proj.weight"]
             wk = sd[f"{p}.self_attn.k_proj.weight"]
             wv = sd[f"{p}.self_attn.v_proj.weight"]
-            write_tensor(fp, torch.cat([wq, wk, wv], dim=0), dtype_code)
+            write_lin(fp, torch.cat([wq, wk, wv], dim=0))
             if cfg["has_qkv_bias"]:
                 bq = sd[f"{p}.self_attn.q_proj.bias"]
                 bk = sd[f"{p}.self_attn.k_proj.bias"]
                 bv = sd[f"{p}.self_attn.v_proj.bias"]
-                write_tensor(fp, torch.cat([bq, bk, bv], dim=0), dtype_code)
+                write_tensor(fp, torch.cat([bq, bk, bv], dim=0), nonlin_code)
             if cfg["has_qk_norm"]:
-                write_tensor(fp, sd[f"{p}.self_attn.q_norm.weight"], dtype_code)
-                write_tensor(fp, sd[f"{p}.self_attn.k_norm.weight"], dtype_code)
-            write_tensor(fp, sd[f"{p}.self_attn.o_proj.weight"], dtype_code)
-            write_tensor(fp, sd[f"{p}.post_attention_layernorm.weight"], dtype_code)
+                write_tensor(fp, sd[f"{p}.self_attn.q_norm.weight"], nonlin_code)
+                write_tensor(fp, sd[f"{p}.self_attn.k_norm.weight"], nonlin_code)
+            write_lin(fp, sd[f"{p}.self_attn.o_proj.weight"])
+            write_tensor(fp, sd[f"{p}.post_attention_layernorm.weight"], nonlin_code)
             wg = sd[f"{p}.mlp.gate_proj.weight"]
             wu = sd[f"{p}.mlp.up_proj.weight"]
-            write_tensor(fp, torch.cat([wg, wu], dim=0), dtype_code)
-            write_tensor(fp, sd[f"{p}.mlp.down_proj.weight"], dtype_code)
-        write_tensor(fp, sd["model.norm.weight"], dtype_code)
+            write_lin(fp, torch.cat([wg, wu], dim=0))
+            write_lin(fp, sd[f"{p}.mlp.down_proj.weight"])
+        write_tensor(fp, sd["model.norm.weight"], nonlin_code)
         if not cfg["tie_word_embeddings"]:
-            write_tensor(fp, sd["lm_head.weight"], dtype_code)
+            write_tensor(fp, sd["lm_head.weight"], nonlin_code)
     return cfg
 
 
@@ -198,32 +269,36 @@ def import_pufllm_to_hf(puf_path, base_hf_id, out_dir):
         q_dim, kv_dim = nh * d, nkv * d
         qkv_dim = q_dim + 2 * kv_dim
 
+        nonlin_code = 1 if dtype_code == 2 else dtype_code
+        def read_lin(shape):
+            return read_nf4_tensor(fp, shape) if dtype_code == 2 else read_tensor(fp, shape, dtype_code)
+
         sd = {}
-        sd["model.embed_tokens.weight"] = read_tensor(fp, (V, H), dtype_code)
+        sd["model.embed_tokens.weight"] = read_tensor(fp, (V, H), nonlin_code)
         for l in range(L):
             p = f"model.layers.{l}"
-            sd[f"{p}.input_layernorm.weight"] = read_tensor(fp, (H,), dtype_code)
-            wqkv = read_tensor(fp, (qkv_dim, H), dtype_code)
+            sd[f"{p}.input_layernorm.weight"] = read_tensor(fp, (H,), nonlin_code)
+            wqkv = read_lin((qkv_dim, H))
             sd[f"{p}.self_attn.q_proj.weight"] = wqkv[:q_dim].contiguous()
             sd[f"{p}.self_attn.k_proj.weight"] = wqkv[q_dim : q_dim + kv_dim].contiguous()
             sd[f"{p}.self_attn.v_proj.weight"] = wqkv[q_dim + kv_dim :].contiguous()
             if has_qkv_bias:
-                bqkv = read_tensor(fp, (qkv_dim,), dtype_code)
+                bqkv = read_tensor(fp, (qkv_dim,), nonlin_code)
                 sd[f"{p}.self_attn.q_proj.bias"] = bqkv[:q_dim].contiguous()
                 sd[f"{p}.self_attn.k_proj.bias"] = bqkv[q_dim : q_dim + kv_dim].contiguous()
                 sd[f"{p}.self_attn.v_proj.bias"] = bqkv[q_dim + kv_dim :].contiguous()
             if has_qk_norm:
-                sd[f"{p}.self_attn.q_norm.weight"] = read_tensor(fp, (d,), dtype_code)
-                sd[f"{p}.self_attn.k_norm.weight"] = read_tensor(fp, (d,), dtype_code)
-            sd[f"{p}.self_attn.o_proj.weight"] = read_tensor(fp, (H, q_dim), dtype_code)
-            sd[f"{p}.post_attention_layernorm.weight"] = read_tensor(fp, (H,), dtype_code)
-            wgu = read_tensor(fp, (2 * F, H), dtype_code)
+                sd[f"{p}.self_attn.q_norm.weight"] = read_tensor(fp, (d,), nonlin_code)
+                sd[f"{p}.self_attn.k_norm.weight"] = read_tensor(fp, (d,), nonlin_code)
+            sd[f"{p}.self_attn.o_proj.weight"] = read_lin((H, q_dim))
+            sd[f"{p}.post_attention_layernorm.weight"] = read_tensor(fp, (H,), nonlin_code)
+            wgu = read_lin((2 * F, H))
             sd[f"{p}.mlp.gate_proj.weight"] = wgu[:F].contiguous()
             sd[f"{p}.mlp.up_proj.weight"] = wgu[F:].contiguous()
-            sd[f"{p}.mlp.down_proj.weight"] = read_tensor(fp, (H, F), dtype_code)
-        sd["model.norm.weight"] = read_tensor(fp, (H,), dtype_code)
+            sd[f"{p}.mlp.down_proj.weight"] = read_lin((H, F))
+        sd["model.norm.weight"] = read_tensor(fp, (H,), nonlin_code)
         if not tie:
-            sd["lm_head.weight"] = read_tensor(fp, (V, H), dtype_code)
+            sd["lm_head.weight"] = read_tensor(fp, (V, H), nonlin_code)
         else:
             sd["lm_head.weight"] = sd["model.embed_tokens.weight"]
 
@@ -241,7 +316,7 @@ def main():
     ap.add_argument("--out", required=True, help="Output .pufllm file (or HF dir when --to-hf)")
     ap.add_argument("--pufllm", default="", help="Input .pufllm when --to-hf is set")
     ap.add_argument("--to-hf", action="store_true", help="Convert .pufllm back to HF safetensors dir")
-    ap.add_argument("--dtype", choices=["fp32", "bf16"], default="bf16")
+    ap.add_argument("--dtype", choices=["fp32", "bf16", "nf4"], default="bf16")
     args = ap.parse_args()
 
     if args.to_hf:

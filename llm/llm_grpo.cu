@@ -507,9 +507,12 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     int num_mb = B_ro / B_tr;
     float inv_T = (gc.temperature > 0.0f) ? (1.0f / gc.temperature) : 1.0f;
 
-    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(model_path, &file_dtype);
+    bool use_qlora = (tc.qlora != 0) || (file_dtype == PUFLLM_DTYPE_NF4);
+    LLM_CHECK(!use_qlora || lc.enabled(), "GRPO QLoRA (--qlora=1 or NF4 model) requires --lora-rank > 0");
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
     m.init_train(B_tr, T_full, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled());
@@ -534,8 +537,9 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
+    const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
     printf("[GRPO] model=%s | mode=%s(r=%d) | P=%d new=%d | prompts=%d x G=%d (B_ro=%d, B_tr=%d, ep=%d, kl=%.3f) | trainable=%.2fM | VRAM=%.2f GB\n",
-        model_path, lc.enabled() ? "LoRA" : "Full", lc.rank, P_len, max_new,
+        model_path, mode_str, lc.rank, P_len, max_new,
         gc.prompts_per_step, gc.group_size, B_ro, B_tr, gc.grpo_epochs, gc.kl_coef, (double)trainable / 1e6, used_gb);
 
     // Host staging
@@ -841,7 +845,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
 }
 
 static void run_eval_gsm8k(const char* model_path, const char* data_path,
-        int B, int max_new, int limit, const char* backend_name, bool use_cudagraphs = true) {
+        int B, int max_new, int limit, const char* backend_name, bool use_cudagraphs = true, bool qlora_flag = false) {
     LLMBackend be;
     be.init(backend_name, 0, true);
 
@@ -851,10 +855,12 @@ static void run_eval_gsm8k(const char* model_path, const char* data_path,
     int P_len = bank.prompt_len;
     if (B > N_eval) B = N_eval;
 
-    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(model_path, &file_dtype);
+    bool use_qlora = qlora_flag || (file_dtype == PUFLLM_DTYPE_NF4);
     LLM_CHECK(cfg.vocab_size == bank.vocab_size, "eval_gsm8k vocab mismatch between model and .pufgrpo");
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
 
     LLMGenerator gen;

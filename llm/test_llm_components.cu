@@ -46,9 +46,10 @@ static void cmd_lora_parity(const char* mod_p, const char* bat_p, const char* lo
 
     LLMBackend be;
     be.init(backend_name, 0, false);
-    LLMModelConfig cfg = LLMModel::read_header(mod_p);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(mod_p, &file_dtype);
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, file_dtype == PUFLLM_DTYPE_NF4);
     m.load_weights(mod_p);
     LLMLoRAConfig lc;
     lc.rank = rank;
@@ -330,9 +331,10 @@ static void cmd_gen_leftpad(const char* mod_p, const char* in_p, const char* out
 
     LLMBackend be;
     be.init(backend_name, 0, false);
-    LLMModelConfig cfg = LLMModel::read_header(mod_p);
+    uint32_t file_dtype = 0;
+    LLMModelConfig cfg = LLMModel::read_header(mod_p, &file_dtype);
     LLMModel m;
-    m.init_params(cfg, &be);
+    m.init_params(cfg, &be, file_dtype == PUFLLM_DTYPE_NF4);
     m.load_weights(mod_p);
 
     LLMGenerator gen;
@@ -438,6 +440,101 @@ static void cmd_topk_topp_test() {
     printf("[PASS] topk_topp_test (all 4 support & distribution checks passed!)\n");
 }
 
+// 7. 4-bit NF4 Quantize/Dequantize & Fused W4A16 Decode GEMV vs dequant+cuBLAS parity test!
+static void cmd_nf4_kernel_test() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+    int shapes[2][2] = {{256, 512}, {384, 896}}; // tests both multiple-of-256 and tail-loop (896 = 3*256+128)!
+    int Ms[7] = {1, 2, 4, 7, 8, 13, 16};
+    uint64_t rng = 123456789ULL;
+    auto next_norm = [&]() -> float {
+        auto u = [&]() {
+            rng += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = rng;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            return ((float)((z >> 40) & 0xFFFFFFu) + 1.0f) / (float)0x1000001u;
+        };
+        return sqrtf(-2.0f * logf(u())) * cosf(6.2831853f * u()) * 0.05f;
+    };
+
+    for (int s = 0; s < 2; s++) {
+        int Out = shapes[s][0], In = shapes[s][1];
+        size_t w_elems = (size_t)Out * In;
+        llm_t* h_w = (llm_t*)malloc(w_elems * sizeof(llm_t));
+        for (size_t i = 0; i < w_elems; i++) h_w[i] = llm_from_f32(next_norm());
+
+        llm_t *d_w = nullptr, *d_deq = nullptr;
+        LLMNF4Weight qW;
+        qW.rows = Out; qW.cols = In;
+        LLM_CUDA_CHECK(cudaMalloc(&d_w, w_elems * sizeof(llm_t)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_deq, w_elems * sizeof(llm_t)));
+        LLM_CUDA_CHECK(cudaMalloc(&qW.data, qW.num_bytes()));
+        LLM_CUDA_CHECK(cudaMalloc(&qW.scales, qW.num_blocks() * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMemcpy(d_w, h_w, w_elems * sizeof(llm_t), cudaMemcpyHostToDevice));
+
+        launch_llm_nf4_quantize(qW, d_w, 0);
+        launch_llm_nf4_dequant(d_deq, qW, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+        llm_t* h_deq = (llm_t*)malloc(w_elems * sizeof(llm_t));
+        LLM_CUDA_CHECK(cudaMemcpy(h_deq, d_deq, w_elems * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double sig = 0.0, err = 0.0;
+        for (size_t i = 0; i < w_elems; i++) {
+            double a = llm_to_f32(h_w[i]), b = llm_to_f32(h_deq[i]);
+            sig += a * a;
+            err += (a - b) * (a - b);
+        }
+        double sqnr = 10.0 * log10(sig / (err + 1e-18));
+        LLM_CHECK(sqnr > 18.0, "NF4 quant->dequant SQNR too low!");
+
+        // Check fused W4A16 GEMV vs dequant + cuBLAS across M = 1..16
+        double worst_rel = 0.0, min_cos = 1.0;
+        for (int mi = 0; mi < 7; mi++) {
+            int M = Ms[mi];
+            llm_t* h_x = (llm_t*)malloc((size_t)M * In * sizeof(llm_t));
+            for (int i = 0; i < M * In; i++) h_x[i] = llm_from_f32(next_norm() * 10.0f);
+            llm_t *d_x = nullptr, *d_y_fused = nullptr, *d_y_ref = nullptr;
+            LLM_CUDA_CHECK(cudaMalloc(&d_x, (size_t)M * In * sizeof(llm_t)));
+            LLM_CUDA_CHECK(cudaMalloc(&d_y_fused, (size_t)M * Out * sizeof(llm_t)));
+            LLM_CUDA_CHECK(cudaMalloc(&d_y_ref, (size_t)M * Out * sizeof(llm_t)));
+            LLM_CUDA_CHECK(cudaMemcpy(d_x, h_x, (size_t)M * In * sizeof(llm_t), cudaMemcpyHostToDevice));
+
+            launch_llm_nf4_gemv_fwd(d_y_fused, d_x, qW, M, 0);
+            be.linear_fwd(d_x, d_deq, d_y_ref, M, Out, In, 0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+            llm_t* h_yf = (llm_t*)malloc((size_t)M * Out * sizeof(llm_t));
+            llm_t* h_yr = (llm_t*)malloc((size_t)M * Out * sizeof(llm_t));
+            LLM_CUDA_CHECK(cudaMemcpy(h_yf, d_y_fused, (size_t)M * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+            LLM_CUDA_CHECK(cudaMemcpy(h_yr, d_y_ref, (size_t)M * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+
+            double dot = 0.0, nf = 0.0, nr = 0.0, diff = 0.0;
+            for (int i = 0; i < M * Out; i++) {
+                double a = llm_to_f32(h_yf[i]), b = llm_to_f32(h_yr[i]);
+                dot += a * b; nf += a * a; nr += b * b; diff += (a - b) * (a - b);
+            }
+            double rel = sqrt(diff / (nr + 1e-18));
+            double cosv = dot / (sqrt(nf * nr) + 1e-18);
+            if (rel > worst_rel) worst_rel = rel;
+            if (cosv < min_cos) min_cos = cosv;
+            double tol = LLM_USE_BF16 ? 5e-3 : 1e-5;
+            LLM_CHECK(rel < tol && cosv > 0.9999, "Fused W4A16 GEMV mismatch vs dequant+cuBLAS!");
+
+            free(h_x); free(h_yf); free(h_yr);
+            cudaFree(d_x); cudaFree(d_y_fused); cudaFree(d_y_ref);
+        }
+        printf("  [PASS NF4 %dx%d] SQNR=%.2f dB | fused W4A16 vs dequant+cuBLAS (M=1..16): worst_rel=%.2e cos=%.6f\n",
+            Out, In, sqnr, worst_rel, min_cos);
+
+        free(h_w); free(h_deq);
+        cudaFree(d_w); cudaFree(d_deq); cudaFree(qW.data); cudaFree(qW.scales);
+    }
+    be.destroy();
+    printf("[PASS] nf4_kernel_test\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -457,6 +554,8 @@ int main(int argc, char** argv) {
         cmd_gsm8k_verifier_test();
     } else if (strcmp(argv[1], "topk_topp") == 0) {
         cmd_topk_topp_test();
+    } else if (strcmp(argv[1], "nf4_kernel") == 0) {
+        cmd_nf4_kernel_test();
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }

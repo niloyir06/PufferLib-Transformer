@@ -158,7 +158,7 @@ def run_sft_unsloth(args):
         model_name=args.model,
         max_seq_length=T,
         dtype=torch.bfloat16,
-        load_in_4bit=False,
+        load_in_4bit=bool(args.load_in_4bit),
     )
     model = FastLanguageModel.get_peft_model(
         model,
@@ -277,7 +277,7 @@ def run_grpo_unsloth(args):
         model_name=args.model,
         max_seq_length=P_len + args.max_new,
         dtype=torch.bfloat16,
-        load_in_4bit=False,
+        load_in_4bit=bool(args.load_in_4bit),
     )
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -517,6 +517,7 @@ def main():
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=float, default=32.0)
     ap.add_argument("--grad-ckpt", type=int, default=0)
+    ap.add_argument("--load-in-4bit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--shuffle", type=int, default=1)
     ap.add_argument("--log-interval", type=int, default=10)

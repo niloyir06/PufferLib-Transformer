@@ -1,5 +1,5 @@
 #pragma once
-#include "llm_kernels.cu"
+#include "llm_nf4.cu"
 
 // Unified Causal Transformer LLM (Llama-3 / Qwen2.5 / Qwen3 / SmolLM2)
 // Supports:
@@ -11,14 +11,19 @@
 
 struct LLMLayerWeights {
     llm_t* norm1;       // (H,)
-    llm_t* w_qkv;       // (qkv_dim, H)  stacked [W_q; W_k; W_v]
+    llm_t* w_qkv;       // (qkv_dim, H)  stacked [W_q; W_k; W_v] (nullptr in QLoRA NF4 mode)
     llm_t* b_qkv;       // (qkv_dim,)    optional (Qwen2.5)
     llm_t* q_norm;      // (d,)          optional (Qwen3)
     llm_t* k_norm;      // (d,)          optional (Qwen3)
-    llm_t* w_o;         // (H, q_dim)
+    llm_t* w_o;         // (H, q_dim)    (nullptr in QLoRA NF4 mode)
     llm_t* norm2;       // (H,)
-    llm_t* w_gate_up;   // (2*F, H)      stacked [W_gate; W_up]
-    llm_t* w_down;      // (H, F)
+    llm_t* w_gate_up;   // (2*F, H)      stacked [W_gate; W_up] (nullptr in QLoRA NF4 mode)
+    llm_t* w_down;      // (H, F)        (nullptr in QLoRA NF4 mode)
+    // 4-bit NF4 base weights (populated when is_qlora == true)
+    LLMNF4Weight q_qkv;
+    LLMNF4Weight q_o;
+    LLMNF4Weight q_gate_up;
+    LLMNF4Weight q_down;
 };
 
 struct LLMLayerGrads {
@@ -87,6 +92,9 @@ struct LLMModel {
 
     // Parameters
     LLMAllocator param_alloc;
+    bool is_qlora = false;
+    llm_t* q_dequant_buf = nullptr; // Shared 1-matrix BF16/FP32 dequant scratch in QLoRA mode
+    size_t q_dequant_elems = 0;
     llm_t* embed = nullptr;       // (V, H)
     LLMLayerWeights* layers = nullptr;
     llm_t* final_norm = nullptr;  // (H,)
@@ -140,9 +148,10 @@ struct LLMModel {
     llm_t* logits_chunk = nullptr;// (ce_chunk, V)
     float* loss_accum = nullptr;  // (1,)
 
-    void init_params(const LLMModelConfig& c, LLMBackend* backend) {
+    void init_params(const LLMModelConfig& c, LLMBackend* backend, bool qlora = false) {
         cfg = c;
         be = backend;
+        is_qlora = qlora;
         LLM_CHECK(cfg.head_dim > 0 && cfg.head_dim % 2 == 0 && cfg.head_dim <= 256,
             "head_dim must be even and <= 256");
         LLM_CHECK(cfg.num_kv_heads > 0 && cfg.num_heads % cfg.num_kv_heads == 0,
@@ -151,26 +160,58 @@ struct LLMModel {
         int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size, d = cfg.head_dim;
 
+        if (is_qlora) {
+            LLM_CHECK(H % LLM_NF4_BLOCK == 0 && q_dim % LLM_NF4_BLOCK == 0 && F % LLM_NF4_BLOCK == 0,
+                "QLoRA NF4 requires H, q_dim, and intermediate_size to be multiples of 64");
+        }
+
         layers = (LLMLayerWeights*)calloc(L, sizeof(LLMLayerWeights));
         param_alloc.reg(&embed, (size_t)V * H);
+        auto reg_nf4 = [&](LLMNF4Weight& qW, int rows, int cols) {
+            qW.rows = rows;
+            qW.cols = cols;
+            param_alloc.reg(&qW.data, qW.num_bytes());
+            param_alloc.reg(&qW.scales, qW.num_blocks());
+        };
         for (int l = 0; l < L; l++) {
             param_alloc.reg(&layers[l].norm1, H);
-            param_alloc.reg(&layers[l].w_qkv, (size_t)qkv_dim * H);
+            if (is_qlora) {
+                reg_nf4(layers[l].q_qkv, qkv_dim, H);
+            } else {
+                param_alloc.reg(&layers[l].w_qkv, (size_t)qkv_dim * H);
+            }
             if (cfg.has_qkv_bias) param_alloc.reg(&layers[l].b_qkv, qkv_dim);
             if (cfg.has_qk_norm) {
                 param_alloc.reg(&layers[l].q_norm, d);
                 param_alloc.reg(&layers[l].k_norm, d);
             }
-            param_alloc.reg(&layers[l].w_o, (size_t)H * q_dim);
+            if (is_qlora) {
+                reg_nf4(layers[l].q_o, H, q_dim);
+            } else {
+                param_alloc.reg(&layers[l].w_o, (size_t)H * q_dim);
+            }
             param_alloc.reg(&layers[l].norm2, H);
-            param_alloc.reg(&layers[l].w_gate_up, (size_t)2 * F * H);
-            param_alloc.reg(&layers[l].w_down, (size_t)H * F);
+            if (is_qlora) {
+                reg_nf4(layers[l].q_gate_up, 2 * F, H);
+                reg_nf4(layers[l].q_down, H, F);
+            } else {
+                param_alloc.reg(&layers[l].w_gate_up, (size_t)2 * F * H);
+                param_alloc.reg(&layers[l].w_down, (size_t)H * F);
+            }
         }
         param_alloc.reg(&final_norm, H);
         if (!cfg.tie_word_embeddings) {
             param_alloc.reg(&lm_head, (size_t)V * H);
         }
         param_alloc.reg(&rope_inv_freq, (size_t)(d / 2));
+        if (is_qlora) {
+            size_t max_w = (size_t)qkv_dim * H;
+            if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
+            if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
+            if ((size_t)H * F > max_w) max_w = (size_t)H * F;
+            q_dequant_elems = max_w;
+            param_alloc.reg(&q_dequant_buf, q_dequant_elems);
+        }
         param_alloc.allocate(true);
         if (cfg.tie_word_embeddings) {
             lm_head = embed;
@@ -180,6 +221,31 @@ struct LLMModel {
             h_rope_inv_freq[p] = powf(cfg.rope_theta, -2.0f * (float)p / (float)d);
         }
         LLM_CUDA_CHECK(cudaMemcpy(rope_inv_freq, h_rope_inv_freq, (size_t)(d / 2) * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS OR 4-bit NF4 (fused W4A16 for small M, dequant+cuBLAS for large M)
+    void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
+            int M, int Out, int In, cudaStream_t stream) const {
+        if (!is_qlora) {
+            be->linear_fwd(X, W, Y, M, Out, In, stream);
+            return;
+        }
+        if (M <= LLM_NF4_FUSED_MAX_B) {
+            launch_llm_nf4_gemv_fwd(Y, X, qW, M, stream);
+        } else {
+            launch_llm_nf4_dequant(q_dequant_buf, qW, stream);
+            be->linear_fwd(X, q_dequant_buf, Y, M, Out, In, stream);
+        }
+    }
+
+    void weight_linear_bwd_dx(const llm_t* dY, const llm_t* W, const LLMNF4Weight& qW, llm_t* dX,
+            int M, int Out, int In, cudaStream_t stream) const {
+        if (!is_qlora) {
+            be->linear_bwd_dx(dY, W, dX, M, Out, In, stream);
+            return;
+        }
+        launch_llm_nf4_dequant(q_dequant_buf, qW, stream);
+        be->linear_bwd_dx(dY, q_dequant_buf, dX, M, Out, In, stream);
     }
 
     // Rebase all parameter pointers to an alternate contiguous weight buffer (e.g. frozen ref policy in full-weight GRPO!)
@@ -427,31 +493,39 @@ struct LLMModel {
         int q_dim = cfg.q_dim(), kv_dim = cfg.kv_dim(), qkv_dim = cfg.qkv_dim();
         int F = cfg.intermediate_size, d = cfg.head_dim;
 
-        // Allocate small merge scratch if LoRA is enabled
+        // Allocate small merge scratch if LoRA or QLoRA is enabled
         llm_t* merge_buf = nullptr;
         size_t max_w = (size_t)qkv_dim * H;
         if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
         if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
         if ((size_t)H * F > max_w) max_w = (size_t)H * F;
-        if (lora_cfg.enabled()) {
+        if (lora_cfg.enabled() && !is_qlora) {
             LLM_CUDA_CHECK(cudaMalloc(&merge_buf, max_w * sizeof(llm_t)));
+        } else if (is_qlora) {
+            merge_buf = q_dequant_buf;
         }
 
-        auto write_merged_slice = [&](const llm_t* base_w, int total_rows, int cols,
+        auto write_merged_slice = [&](const llm_t* base_w, const LLMNF4Weight& qW, int total_rows, int cols,
                 llm_t* A0, llm_t* B0, int r0, int off0,
                 llm_t* A1, llm_t* B1, int r1, int off1,
                 llm_t* A2, llm_t* B2, int r2, int off2) {
             size_t elems = (size_t)total_rows * cols;
-            if (!lora_cfg.enabled() || (!A0 && !A1 && !A2)) {
-                write_gpu_tensor(fp, base_w, elems);
-                return;
+            if (is_qlora) {
+                launch_llm_nf4_dequant(merge_buf, qW, 0);
+            } else {
+                if (!lora_cfg.enabled() || (!A0 && !A1 && !A2)) {
+                    write_gpu_tensor(fp, base_w, elems);
+                    return;
+                }
+                LLM_CUDA_CHECK(cudaMemcpy(merge_buf, base_w, elems * sizeof(llm_t), cudaMemcpyDeviceToDevice));
             }
-            LLM_CUDA_CHECK(cudaMemcpy(merge_buf, base_w, elems * sizeof(llm_t), cudaMemcpyDeviceToDevice));
-            int r = lora_cfg.rank;
-            float sc = lora_cfg.scale();
-            if (A0 && B0) be->gemm(false, false, r0, cols, r, B0, A0, merge_buf + (size_t)off0 * cols, 0, sc, 1.0f);
-            if (A1 && B1) be->gemm(false, false, r1, cols, r, B1, A1, merge_buf + (size_t)off1 * cols, 0, sc, 1.0f);
-            if (A2 && B2) be->gemm(false, false, r2, cols, r, B2, A2, merge_buf + (size_t)off2 * cols, 0, sc, 1.0f);
+            if (lora_cfg.enabled()) {
+                int r = lora_cfg.rank;
+                float sc = lora_cfg.scale();
+                if (A0 && B0) be->gemm(false, false, r0, cols, r, B0, A0, merge_buf + (size_t)off0 * cols, 0, sc, 1.0f);
+                if (A1 && B1) be->gemm(false, false, r1, cols, r, B1, A1, merge_buf + (size_t)off1 * cols, 0, sc, 1.0f);
+                if (A2 && B2) be->gemm(false, false, r2, cols, r, B2, A2, merge_buf + (size_t)off2 * cols, 0, sc, 1.0f);
+            }
             LLM_CUDA_CHECK(cudaDeviceSynchronize());
             write_gpu_tensor(fp, merge_buf, elems);
         };
@@ -459,7 +533,7 @@ struct LLMModel {
         write_gpu_tensor(fp, embed, (size_t)V * H);
         for (int l = 0; l < L; l++) {
             write_gpu_tensor(fp, layers[l].norm1, H);
-            write_merged_slice(layers[l].w_qkv, qkv_dim, H,
+            write_merged_slice(layers[l].w_qkv, layers[l].q_qkv, qkv_dim, H,
                 lora ? lora[l].Aq : nullptr, lora ? lora[l].Bq : nullptr, q_dim, 0,
                 lora ? lora[l].Ak : nullptr, lora ? lora[l].Bk : nullptr, kv_dim, q_dim,
                 lora ? lora[l].Av : nullptr, lora ? lora[l].Bv : nullptr, kv_dim, q_dim + kv_dim);
@@ -468,15 +542,15 @@ struct LLMModel {
                 write_gpu_tensor(fp, layers[l].q_norm, d);
                 write_gpu_tensor(fp, layers[l].k_norm, d);
             }
-            write_merged_slice(layers[l].w_o, H, q_dim,
+            write_merged_slice(layers[l].w_o, layers[l].q_o, H, q_dim,
                 lora ? lora[l].Ao : nullptr, lora ? lora[l].Bo : nullptr, H, 0,
                 nullptr, nullptr, 0, 0, nullptr, nullptr, 0, 0);
             write_gpu_tensor(fp, layers[l].norm2, H);
-            write_merged_slice(layers[l].w_gate_up, 2 * F, H,
+            write_merged_slice(layers[l].w_gate_up, layers[l].q_gate_up, 2 * F, H,
                 lora ? lora[l].Ag : nullptr, lora ? lora[l].Bg : nullptr, F, 0,
                 lora ? lora[l].Au : nullptr, lora ? lora[l].Bu : nullptr, F, F,
                 nullptr, nullptr, 0, 0);
-            write_merged_slice(layers[l].w_down, H, F,
+            write_merged_slice(layers[l].w_down, layers[l].q_down, H, F,
                 lora ? lora[l].Ad : nullptr, lora ? lora[l].Bd : nullptr, H, 0,
                 nullptr, nullptr, 0, 0, nullptr, nullptr, 0, 0);
         }
@@ -484,7 +558,7 @@ struct LLMModel {
         if (!cfg.tie_word_embeddings) {
             write_gpu_tensor(fp, lm_head, (size_t)V * H);
         }
-        if (merge_buf) cudaFree(merge_buf);
+        if (merge_buf && !is_qlora) cudaFree(merge_buf);
         fclose(fp);
     }
 
@@ -553,6 +627,11 @@ struct LLMModel {
             hdr.cfg.has_qkv_bias == cfg.has_qkv_bias && hdr.cfg.has_qk_norm == cfg.has_qk_norm,
             "loaded .pufllm header config does not match model config");
         uint32_t fd = hdr.dtype;
+        LLM_CHECK(fd == PUFLLM_DTYPE_FP32 || fd == PUFLLM_DTYPE_BF16 || fd == PUFLLM_DTYPE_NF4,
+            "unsupported .pufllm dtype");
+        LLM_CHECK(fd != PUFLLM_DTYPE_NF4 || is_qlora,
+            "NF4 .pufllm requires init_params(..., qlora=true) / --qlora=1");
+        uint32_t nonlin_fd = (fd == PUFLLM_DTYPE_NF4) ? PUFLLM_DTYPE_BF16 : fd;
 
         int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size, d = cfg.head_dim;
@@ -566,23 +645,46 @@ struct LLMModel {
         }
         LLM_CUDA_CHECK(cudaMemcpy(rope_inv_freq, h_rope_inv_freq, (size_t)(d / 2) * sizeof(float), cudaMemcpyHostToDevice));
 
-        read_tensor_to_gpu(fp, embed, (size_t)V * H, fd);
-        for (int l = 0; l < L; l++) {
-            read_tensor_to_gpu(fp, layers[l].norm1, H, fd);
-            read_tensor_to_gpu(fp, layers[l].w_qkv, (size_t)qkv_dim * H, fd);
-            if (cfg.has_qkv_bias) read_tensor_to_gpu(fp, layers[l].b_qkv, qkv_dim, fd);
-            if (cfg.has_qk_norm) {
-                read_tensor_to_gpu(fp, layers[l].q_norm, d, fd);
-                read_tensor_to_gpu(fp, layers[l].k_norm, d, fd);
+        auto read_linear_weight = [&](llm_t* w_dst, const LLMNF4Weight& q_dst, size_t elems) {
+            if (!is_qlora) {
+                read_tensor_to_gpu(fp, w_dst, elems, fd);
+                return;
             }
-            read_tensor_to_gpu(fp, layers[l].w_o, (size_t)H * q_dim, fd);
-            read_tensor_to_gpu(fp, layers[l].norm2, H, fd);
-            read_tensor_to_gpu(fp, layers[l].w_gate_up, (size_t)2 * F * H, fd);
-            read_tensor_to_gpu(fp, layers[l].w_down, (size_t)H * F, fd);
+            if (fd == PUFLLM_DTYPE_NF4) {
+                size_t nb = q_dst.num_bytes(), ns = q_dst.num_blocks();
+                uint8_t* hd = (uint8_t*)malloc(nb);
+                float* hs = (float*)malloc(ns * sizeof(float));
+                LLM_CHECK(hd && hs, "malloc failed reading NF4 weight");
+                LLM_FREAD(hd, 1, nb, fp);
+                LLM_FREAD(hs, sizeof(float), ns, fp);
+                LLM_CUDA_CHECK(cudaMemcpy(q_dst.data, hd, nb, cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(q_dst.scales, hs, ns * sizeof(float), cudaMemcpyHostToDevice));
+                free(hd); free(hs);
+            } else {
+                // Stream 1 matrix into shared q_dequant_buf and quantize directly into 4-bit NF4 on GPU!
+                read_tensor_to_gpu(fp, q_dequant_buf, elems, fd);
+                launch_llm_nf4_quantize(q_dst, q_dequant_buf, 0);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(0));
+            }
+        };
+
+        read_tensor_to_gpu(fp, embed, (size_t)V * H, nonlin_fd);
+        for (int l = 0; l < L; l++) {
+            read_tensor_to_gpu(fp, layers[l].norm1, H, nonlin_fd);
+            read_linear_weight(layers[l].w_qkv, layers[l].q_qkv, (size_t)qkv_dim * H);
+            if (cfg.has_qkv_bias) read_tensor_to_gpu(fp, layers[l].b_qkv, qkv_dim, nonlin_fd);
+            if (cfg.has_qk_norm) {
+                read_tensor_to_gpu(fp, layers[l].q_norm, d, nonlin_fd);
+                read_tensor_to_gpu(fp, layers[l].k_norm, d, nonlin_fd);
+            }
+            read_linear_weight(layers[l].w_o, layers[l].q_o, (size_t)H * q_dim);
+            read_tensor_to_gpu(fp, layers[l].norm2, H, nonlin_fd);
+            read_linear_weight(layers[l].w_gate_up, layers[l].q_gate_up, (size_t)2 * F * H);
+            read_linear_weight(layers[l].w_down, layers[l].q_down, (size_t)H * F);
         }
-        read_tensor_to_gpu(fp, final_norm, H, fd);
+        read_tensor_to_gpu(fp, final_norm, H, nonlin_fd);
         if (!cfg.tie_word_embeddings) {
-            read_tensor_to_gpu(fp, lm_head, (size_t)V * H, fd);
+            read_tensor_to_gpu(fp, lm_head, (size_t)V * H, nonlin_fd);
         }
         fclose(fp);
     }
@@ -733,7 +835,7 @@ struct LLMModel {
         launch_llm_rmsnorm_fwd(a.u1, a.inv_rms1, x_cur, w.norm1, N, H, cfg.rms_norm_eps, stream);
 
         // 2. QKV linear (+ optional fused LoRA on q/k/v) + fused bias + optional QK-Norm + split-half RoPE
-        be->linear_fwd(a.u1, w.w_qkv, a.qkv, N, qkv_dim, H, stream);
+        weight_linear_fwd(a.u1, w.w_qkv, w.q_qkv, a.qkv, N, qkv_dim, H, stream);
         if (do_lora) {
             lora_qkv_fwd(a.u1, lora[l], a.lora_h_qkv, a.qkv, N, H, q_dim, kv_dim, stream);
         }
@@ -776,20 +878,20 @@ struct LLMModel {
         }
 
         // 4. Output projection (+ optional LoRA o) + fused residual add & Pre-FFN RMSNorm
-        be->linear_fwd(a.o_flat, w.w_o, tmp_h, N, H, q_dim, stream);
+        weight_linear_fwd(a.o_flat, w.w_o, w.q_o, tmp_h, N, H, q_dim, stream);
         if (do_lora) {
             lora_single_fwd(a.o_flat, lora[l].Ao, lora[l].Bo, a.lora_h_o, tmp_h, N, H, q_dim, H, 0, stream);
         }
         launch_llm_add_rmsnorm_fwd(a.x_mid, a.u2, a.inv_rms2, x_cur, tmp_h, w.norm2, N, H, cfg.rms_norm_eps, stream);
 
         // 5. SwiGLU FFN (+ optional fused LoRA gate/up/down) + residual add
-        be->linear_fwd(a.u2, w.w_gate_up, a.ffn_pre, N, 2 * F, H, stream);
+        weight_linear_fwd(a.u2, w.w_gate_up, w.q_gate_up, a.ffn_pre, N, 2 * F, H, stream);
         if (do_lora) {
             lora_gu_fwd(a.u2, lora[l], a.lora_h_gu, a.ffn_pre, N, H, F, stream);
         }
         llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(
             a.ffn_act, a.ffn_pre, N, F);
-        be->linear_fwd(a.ffn_act, w.w_down, tmp_h, N, H, F, stream);
+        weight_linear_fwd(a.ffn_act, w.w_down, w.q_down, tmp_h, N, H, F, stream);
         if (do_lora) {
             lora_single_fwd(a.ffn_act, lora[l].Ad, lora[l].Bd, a.lora_h_d, tmp_h, N, H, F, H, 0, stream);
         }
@@ -833,7 +935,7 @@ struct LLMModel {
 
             // FFN backward
             if (do_full) be->linear_bwd_dw_async(g_cur, a.ffn_act, grads[l].w_down, N, H, F, stream, 1.0f, 1.0f);
-            be->linear_bwd_dx(g_cur, w.w_down, d_ffn_act, N, H, F, stream);
+            weight_linear_bwd_dx(g_cur, w.w_down, w.q_down, d_ffn_act, N, H, F, stream);
             if (do_lora) {
                 lora_single_bwd(g_cur, a.ffn_act, a.lora_h_d, lora[l].Ad, lora[l].Bd,
                     lora_grads[l].Ad, lora_grads[l].Bd, d_ffn_act, dtmp_d, N, H, F, H, 0, true, stream);
@@ -842,7 +944,7 @@ struct LLMModel {
             llm_swiglu_bwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_ffn_pre, d_ffn_act, a.ffn_pre, N, F);
             if (do_full) be->linear_bwd_dw_async(d_ffn_pre, a.u2, grads[l].w_gate_up, N, 2 * F, H, stream, 1.0f, 1.0f);
-            be->linear_bwd_dx(d_ffn_pre, w.w_gate_up, tmp_h, N, 2 * F, H, stream);
+            weight_linear_bwd_dx(d_ffn_pre, w.w_gate_up, w.q_gate_up, tmp_h, N, 2 * F, H, stream);
             if (do_lora) {
                 lora_gu_bwd(d_ffn_pre, a.u2, a.lora_h_gu, lora[l], lora_grads[l], tmp_h, dtmp_gu, N, H, F, stream);
             }
@@ -851,7 +953,7 @@ struct LLMModel {
 
             // Attention backward
             if (do_full) be->linear_bwd_dw_async(d_x_mid, a.o_flat, grads[l].w_o, N, H, q_dim, stream, 1.0f, 1.0f);
-            be->linear_bwd_dx(d_x_mid, w.w_o, tmp_qdim, N, H, q_dim, stream);
+            weight_linear_bwd_dx(d_x_mid, w.w_o, w.q_o, tmp_qdim, N, H, q_dim, stream);
             if (do_lora) {
                 lora_single_bwd(d_x_mid, a.o_flat, a.lora_h_o, lora[l].Ao, lora[l].Bo,
                     lora_grads[l].Ao, lora_grads[l].Bo, tmp_qdim, dtmp_o, N, H, q_dim, H, 0, true, stream);
@@ -909,7 +1011,7 @@ struct LLMModel {
             if (do_full) be->linear_bwd_dw_async(d_qkv, a.u1, grads[l].w_qkv, N, qkv_dim, H, stream, 1.0f, 1.0f);
             bool need_dx_in = (l > 0 || d_embed_f32 != nullptr);
             if (need_dx_in) {
-                be->linear_bwd_dx(d_qkv, w.w_qkv, tmp_h, N, qkv_dim, H, stream);
+                weight_linear_bwd_dx(d_qkv, w.w_qkv, w.q_qkv, tmp_h, N, qkv_dim, H, stream);
             }
             if (do_lora) {
                 lora_qkv_bwd(d_qkv, a.u1, a.lora_h_qkv, lora[l], lora_grads[l], tmp_h, dtmp_qkv, N, H, q_dim, kv_dim, need_dx_in, stream);
