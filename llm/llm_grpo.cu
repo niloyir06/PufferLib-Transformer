@@ -9,6 +9,96 @@
 
 static constexpr uint32_t PUFGRPO_MAGIC = 0x50524750u; // "PGRP"
 
+static bool llm_parse_int_at(const char* buf, int pos, int i, long long* out_val, int* next_i) {
+    int p = i;
+    bool neg = false;
+    if (p < pos && buf[p] == '-') {
+        neg = true;
+        p++;
+    }
+    if (p >= pos || buf[p] < '0' || buf[p] > '9') {
+        *next_i = i + 1;
+        return false;
+    }
+    long long val = 0;
+    int digits = 0;
+    while (p < pos) {
+        if (buf[p] >= '0' && buf[p] <= '9') {
+            if (digits < 15) val = val * 10 + (buf[p] - '0');
+            digits++;
+            p++;
+        } else if (buf[p] == ',' && p + 1 < pos && buf[p + 1] >= '0' && buf[p + 1] <= '9') {
+            p++;
+        } else {
+            break;
+        }
+    }
+    bool is_non_int = false;
+    if (p < pos && buf[p] == '.' && p + 1 < pos && buf[p + 1] >= '0' && buf[p + 1] <= '9') {
+        p++;
+        while (p < pos && buf[p] >= '0' && buf[p] <= '9') {
+            if (buf[p] != '0') is_non_int = true;
+            p++;
+        }
+    }
+    *next_i = p;
+    if (is_non_int || digits == 0 || digits > 15) return false;
+    *out_val = neg ? -val : val;
+    return true;
+}
+
+static bool llm_extract_gsm8k_answer(const char* buf, int pos, long long* out_val, int* has_hash_out) {
+    int last_hash = -1;
+    for (int i = 0; i + 3 < pos; i++) {
+        if (buf[i] == '#' && buf[i + 1] == '#' && buf[i + 2] == '#' && buf[i + 3] == '#') {
+            last_hash = i;
+        }
+    }
+    if (last_hash >= 0) {
+        if (has_hash_out) *has_hash_out = 1;
+        int end = last_hash + 68;
+        if (end > pos) end = pos;
+        for (int i = last_hash + 4; i < end; i++) {
+            bool is_neg_start = (buf[i] == '-' && i + 1 < pos && buf[i + 1] >= '0' && buf[i + 1] <= '9');
+            bool is_dig_start = (buf[i] >= '0' && buf[i] <= '9');
+            if (is_neg_start || is_dig_start) {
+                long long val = 0;
+                int ni = i;
+                if (llm_parse_int_at(buf, pos, i, &val, &ni)) {
+                    *out_val = val;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    if (has_hash_out) *has_hash_out = 0;
+    bool found = false;
+    long long last_val = 0;
+    for (int i = 0; i < pos; ) {
+        bool prev_num_ctx = (i > 0 && ((buf[i - 1] >= '0' && buf[i - 1] <= '9') || buf[i - 1] == ')'));
+        bool is_neg_start = (!prev_num_ctx && buf[i] == '-' && i + 1 < pos && buf[i + 1] >= '0' && buf[i + 1] <= '9');
+        bool is_dig_start = (buf[i] >= '0' && buf[i] <= '9');
+        if (is_neg_start || is_dig_start) {
+            long long val = 0;
+            int ni = i;
+            if (llm_parse_int_at(buf, pos, i, &val, &ni)) {
+                last_val = val;
+                found = true;
+            } else {
+                found = false; // non-integer decimal at tail supersedes earlier ints
+            }
+            i = (ni > i) ? ni : (i + 1);
+        } else {
+            i++;
+        }
+    }
+    if (found) *out_val = last_val;
+    return found;
+}
+
 struct GRPOPromptBank {
     int num_prompts = 0;
     int prompt_len = 0;
@@ -59,41 +149,43 @@ struct GRPOPromptBank {
         fclose(fp);
     }
 
-    // Decode completion token slice to text and verify exact integer answer!
-    float verify_math(const int* comp_toks, int comp_len, int expected_ans, int* parsed_out = nullptr) const {
-        char buf[1024];
+    int decode_tokens(const int* toks, int len, char* buf, int buf_cap) const {
         int pos = 0;
-        for (int i = 0; i < comp_len && pos < 1000; i++) {
-            int tid = comp_toks[i];
+        int lim = buf_cap - 1;
+        for (int i = 0; i < len && pos < lim; i++) {
+            int tid = toks[i];
             if (tid == eos_token_id) break;
             if (tid < 0 || tid >= vocab_size) continue;
             int s = tok_str_off[tid], e = tok_str_off[tid + 1];
-            for (int k = s; k < e && pos < 1000; k++) buf[pos++] = tok_str_buf[k];
+            for (int k = s; k < e && pos < lim; k++) buf[pos++] = tok_str_buf[k];
         }
         buf[pos] = '\0';
+        return pos;
+    }
 
-        // Parse the LAST integer in the completion (or after '=' / 'Answer:'), standard RLVR math rule!
-        // Also check the first integer if short direct-answer format.
-        int found = 0;
-        long last_num = 0;
-        for (int i = 0; i < pos; ) {
-            if ((buf[i] == '-' && i + 1 < pos && buf[i + 1] >= '0' && buf[i + 1] <= '9')
-                    || (buf[i] >= '0' && buf[i] <= '9')) {
-                char* endp = nullptr;
-                long val = strtol(buf + i, &endp, 10);
-                if (endp > buf + i) {
-                    last_num = val;
-                    found = 1;
-                    i = (int)(endp - buf);
-                    continue;
-                }
-            }
-            i++;
-        }
-        if (parsed_out) *parsed_out = found ? (int)last_num : -999999;
-        if (!found) return 0.0f;
-        if ((int)last_num == expected_ans) return 1.0f;
-        return 0.1f; // format bonus for producing a valid integer
+    // Decode completion token slice to text and verify exact GSM8K integer answer!
+    // Reward shaping:
+    //   1.00 = exact integer match with `#### <ans>` format
+    //   0.85 = exact integer match (fallback last integer without `####`)
+    //   0.15 = produced `####` format but wrong/non-integer answer
+    //   0.05 = produced an integer without `####`, wrong answer
+    //   0.00 = no valid answer
+    float verify_math(const int* comp_toks, int comp_len, int expected_ans,
+            int* parsed_out = nullptr, int* exact_out = nullptr, int* hash_fmt_out = nullptr) const {
+        char buf[8192];
+        int pos = decode_tokens(comp_toks, comp_len, buf, (int)sizeof(buf));
+        long long parsed = 0;
+        int has_hash = 0;
+        bool found = llm_extract_gsm8k_answer(buf, pos, &parsed, &has_hash);
+        int exact = (found && parsed == (long long)expected_ans) ? 1 : 0;
+        if (parsed_out) *parsed_out = found ? (int)parsed : -999999;
+        if (exact_out) *exact_out = exact;
+        if (hash_fmt_out) *hash_fmt_out = has_hash;
+        if (exact && has_hash) return 1.0f;
+        if (exact) return 0.85f;
+        if (has_hash) return 0.15f;
+        if (found) return 0.05f;
+        return 0.0f;
     }
 
     void free_all() {
@@ -573,17 +665,19 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         total_rollout_s += t_ro;
 
         // 3. Verify completions & compute GRPO group-normalized advantages + left-pad masks
-        double mean_rew = 0.0, acc_rate = 0.0;
+        double mean_rew = 0.0, acc_rate = 0.0, strict_rate = 0.0;
         double total_valid_toks = 0.0;
         for (int pi = 0; pi < gc.prompts_per_step; pi++) {
             float r_sum = 0.0f;
             for (int g = 0; g < gc.group_size; g++) {
                 int b = pi * gc.group_size + g;
-                float r = bank.verify_math(h_comp + (size_t)b * max_new, max_new, step_ans[pi]);
+                int exact = 0, has_hash = 0;
+                float r = bank.verify_math(h_comp + (size_t)b * max_new, max_new, step_ans[pi], nullptr, &exact, &has_hash);
                 h_rewards[b] = r;
                 r_sum += r;
                 mean_rew += r;
-                if (r >= 0.99f) acc_rate += 1.0;
+                if (exact) acc_rate += 1.0;
+                if (exact && has_hash) strict_rate += 1.0;
             }
             float r_mean = r_sum / (float)gc.group_size;
             float r_var = 0.0f;
@@ -623,6 +717,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         }
         mean_rew /= (double)B_ro;
         acc_rate /= (double)B_ro;
+        strict_rate /= (double)B_ro;
 
         double t_tr0 = llm_wall_time();
         // 4a. Compute exact old_lp using training forward pass (guarantees epoch-0 ratio == 1.0000!)
@@ -706,8 +801,8 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         if (step == 0 || (step + 1) % tc.log_interval == 0 || step == tc.total_steps - 1) {
             float mean_kl = total_valid_toks > 0.0 ? (h_metrics[1] / (float)total_valid_toks) : 0.0f;
             float clip_frac = total_valid_toks > 0.0 ? (h_metrics[2] / (float)total_valid_toks) : 0.0f;
-            printf("grpo=%3d/%d | rew=%.3f acc=%.1f%% | kl=%.4f clip=%.3f gnorm=%.2f | ro=%.0fms tr=%.0fms (%.0f comp_tok/s)\n",
-                step + 1, tc.total_steps, mean_rew, acc_rate * 100.0, mean_kl, clip_frac, gnorm,
+            printf("grpo=%3d/%d | rew=%.3f acc=%.1f%% (####=%.1f%%) | kl=%.4f clip=%.3f gnorm=%.2f | ro=%.0fms tr=%.0fms (%.0f comp_tok/s)\n",
+                step + 1, tc.total_steps, mean_rew, acc_rate * 100.0, strict_rate * 100.0, mean_kl, clip_frac, gnorm,
                 t_ro * 1000.0, t_tr * 1000.0, (double)(B_ro * max_new) / dt);
             fflush(stdout);
         }
@@ -737,6 +832,90 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     if (d_ref_mb) cudaFree(d_ref_mb);
     if (ref_param_base) cudaFree(ref_param_base);
     opt.destroy();
+    gen.free_all();
+    m.free_all();
+    bank.free_all();
+    be.destroy();
+}
+
+static void run_eval_gsm8k(const char* model_path, const char* data_path,
+        int B, int max_new, int limit, const char* backend_name) {
+    LLMBackend be;
+    be.init(backend_name, 0, true);
+
+    GRPOPromptBank bank;
+    bank.load(data_path);
+    int N_eval = (limit > 0 && limit < bank.num_prompts) ? limit : bank.num_prompts;
+    int P_len = bank.prompt_len;
+    if (B > N_eval) B = N_eval;
+
+    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    LLM_CHECK(cfg.vocab_size == bank.vocab_size, "eval_gsm8k vocab mismatch between model and .pufgrpo");
+    LLMModel m;
+    m.init_params(cfg, &be);
+    m.load_weights(model_path);
+
+    LLMGenerator gen;
+    gen.init(&m, B, P_len + max_new, P_len);
+
+    int* h_prompts = (int*)malloc((size_t)B * P_len * sizeof(int));
+    int* h_pstarts = (int*)malloc((size_t)B * sizeof(int));
+    int* h_comp = (int*)malloc((size_t)B * max_new * sizeof(int));
+    LLM_CHECK(h_prompts && h_pstarts && h_comp, "eval_gsm8k host alloc failed");
+
+    int n_exact = 0, n_strict = 0, n_hash = 0;
+    long long total_gen_toks = 0;
+    double t0 = llm_wall_time();
+    char sample_buf[8192];
+
+    for (int base = 0; base < N_eval; base += B) {
+        int cur_B = (base + B <= N_eval) ? B : (N_eval - base);
+        for (int b = 0; b < cur_B; b++) {
+            int idx = base + b;
+            h_pstarts[b] = bank.prompt_starts[idx];
+            memcpy(h_prompts + (size_t)b * P_len,
+                bank.prompt_tokens + (size_t)idx * P_len, (size_t)P_len * sizeof(int));
+        }
+        gen.generate_batch(h_prompts, cur_B, P_len, max_new, 0.0f, 0ULL, h_comp, nullptr,
+            h_pstarts, bank.eos_token_id);
+
+        for (int b = 0; b < cur_B; b++) {
+            int idx = base + b;
+            const int* comp = h_comp + (size_t)b * max_new;
+            int tok_len = max_new;
+            for (int k = 0; k < max_new; k++) {
+                if (comp[k] == bank.eos_token_id) { tok_len = k + 1; break; }
+            }
+            total_gen_toks += tok_len;
+            int parsed = -999999, exact = 0, has_hash = 0;
+            bank.verify_math(comp, max_new, bank.answers[idx], &parsed, &exact, &has_hash);
+            if (exact) n_exact++;
+            if (exact && has_hash) n_strict++;
+            if (has_hash) n_hash++;
+            if (idx < 3) {
+                int slen = bank.decode_tokens(comp, max_new, sample_buf, (int)sizeof(sample_buf));
+                for (int c = 0; c < slen; c++) if (sample_buf[c] == '\n' || sample_buf[c] == '\r') sample_buf[c] = ' ';
+                if (slen > 180) { sample_buf[177] = '.'; sample_buf[178] = '.'; sample_buf[179] = '.'; sample_buf[180] = '\0'; }
+                printf("  [sample %d] gold=%d parsed=%d exact=%d ####=%d len=%d | %s\n",
+                    idx, bank.answers[idx], parsed, exact, has_hash, tok_len, sample_buf);
+            }
+        }
+        int done = base + cur_B;
+        if (done % (B * 2) == 0 || done == N_eval) {
+            printf("  eval=%d/%d | exact=%.1f%% (%d/%d) | strict_####=%.1f%% (%d/%d) | hash_fmt=%.1f%%\n",
+                done, N_eval, 100.0 * n_exact / done, n_exact, done,
+                100.0 * n_strict / done, n_strict, done, 100.0 * n_hash / done);
+        }
+    }
+
+    double wall = llm_wall_time() - t0;
+    printf("[EVAL GSM8K] N=%d | exact_acc=%.2f%% (%d/%d) | strict_####_acc=%.2f%% (%d/%d) | hash_fmt=%.1f%% | avg_len=%.1f | wall=%.2fs | tok/s=%.0f\n",
+        N_eval, 100.0 * n_exact / N_eval, n_exact, N_eval,
+        100.0 * n_strict / N_eval, n_strict, N_eval,
+        100.0 * n_hash / N_eval, (double)total_gen_toks / N_eval,
+        wall, (double)total_gen_toks / wall);
+
+    free(h_prompts); free(h_pstarts); free(h_comp);
     gen.free_all();
     m.free_all();
     bank.free_all();

@@ -259,51 +259,57 @@ def test_grpo_gradient_and_full_kl_parity():
     total_loss = ((pg_loss + kl_coef * kl_per_tok) * msk_t).sum() / msk_t.sum()
     total_loss.backward()
 
-    with tempfile.TemporaryDirectory() as td:
-        mod_p = os.path.join(td, "pol.pufllm")
-        ref_p = os.path.join(td, "ref.pufllm")
-        bat_p = os.path.join(td, "gbat.bin")
-        out_p = os.path.join(td, "gout.bin")
-        export_model_obj(pol_model, mod_p, dtype="fp32")
-        export_model_obj(ref_model, ref_p, dtype="fp32")
-        with open(bat_p, "wb") as bf:
-            bf.write(struct.pack("<3i3f", B, T, 16, inv_T, clip_eps, kl_coef))
-            bf.write(toks.tobytes()); bf.write(tgts.tobytes())
-            bf.write(doc.tobytes()); bf.write(pos.tobytes())
-            bf.write(msks.tobytes()); bf.write(olp_np.tobytes()); bf.write(adv.tobytes())
-        subprocess.run([COMP_F32, "grpo_parity", mod_p, ref_p, bat_p, out_p, "base"], check=True)
-        with open(out_p, "rb") as of:
-            rest = np.frombuffer(of.read(), dtype=np.float32)
+    for mode_tag, comp_bin, dt_str, backend, rtol, atol, min_cos in [
+        ("FP32/base", COMP_F32, "fp32", "base", 1e-4, 2e-4, 0.99999),
+        ("BF16/ampere", COMP_BF16, "bf16", "ampere", 5e-2, 5e-2, 0.999),
+    ]:
+        with tempfile.TemporaryDirectory() as td:
+            mod_p = os.path.join(td, "pol.pufllm")
+            ref_p = os.path.join(td, "ref.pufllm")
+            bat_p = os.path.join(td, "gbat.bin")
+            out_p = os.path.join(td, "gout.bin")
+            export_model_obj(pol_model, mod_p, dtype=dt_str)
+            export_model_obj(ref_model, ref_p, dtype=dt_str)
+            with open(bat_p, "wb") as bf:
+                bf.write(struct.pack("<3i3f", B, T, 16, inv_T, clip_eps, kl_coef))
+                bf.write(toks.tobytes()); bf.write(tgts.tobytes())
+                bf.write(doc.tobytes()); bf.write(pos.tobytes())
+                bf.write(msks.tobytes()); bf.write(olp_np.tobytes()); bf.write(adv.tobytes())
+            subprocess.run([comp_bin, "grpo_parity", mod_p, ref_p, bat_p, out_p, backend], check=True)
+            with open(out_p, "rb") as of:
+                rest = np.frombuffer(of.read(), dtype=np.float32)
 
-    N = B * T
-    off = 0
-    cur_lp_got = rest[off : off + N].reshape(B, T); off += N
-    ref_lp_got = rest[off : off + N].reshape(B, T); off += N
-    metrics_got = rest[off : off + 3]; off += 3
-    errs = {}
-    test_llm_parity.check_tensor("cur_lp", cur_lp_got, (cur_lp_ref.detach().numpy() * msks), 1e-4, 2e-4, errs, 0.99999)
-    test_llm_parity.check_tensor("ref_lp", ref_lp_got, ref_lp_ref.numpy(), 1e-4, 2e-4, errs, 0.99999)
-    kl_sum_ref = float((kl_per_tok * msk_t).sum().item())
-    assert kl_sum_ref > 0.01 and abs(metrics_got[1] - kl_sum_ref) / kl_sum_ref < 1e-4, f"KL mismatch {metrics_got[1]} vs {kl_sum_ref}"
+        N = B * T
+        off = 0
+        cur_lp_got = rest[off : off + N].reshape(B, T); off += N
+        ref_lp_got = rest[off : off + N].reshape(B, T); off += N
+        metrics_got = rest[off : off + 3]; off += 3
+        errs = {}
+        test_llm_parity.check_tensor("cur_lp", cur_lp_got, (cur_lp_ref.detach().numpy() * msks), rtol, atol, errs, min_cos)
+        test_llm_parity.check_tensor("ref_lp", ref_lp_got, ref_lp_ref.numpy(), rtol, atol, errs, min_cos)
+        kl_sum_ref = float((kl_per_tok * msk_t).sum().item())
+        kl_tol = 1e-4 if dt_str == "fp32" else 2e-2
+        assert kl_sum_ref > 0.01 and abs(metrics_got[1] - kl_sum_ref) / kl_sum_ref < kl_tol, f"[{mode_tag}] KL mismatch {metrics_got[1]} vs {kl_sum_ref}"
 
-    d_embed_got = rest[off : off + V * c.hidden_size].reshape(V, c.hidden_size); off += V * c.hidden_size
-    test_llm_parity.check_tensor("d_embed", d_embed_got, pol_model.model.embed_tokens.weight.grad.numpy(), 1e-4, 2e-4, errs, 0.99999)
-    for l in range(c.num_hidden_layers):
-        p = pol_model.model.layers[l]
-        g_qkv_ref = torch.cat([p.self_attn.q_proj.weight.grad, p.self_attn.k_proj.weight.grad, p.self_attn.v_proj.weight.grad], dim=0).numpy()
-        sz = g_qkv_ref.size
-        test_llm_parity.check_tensor(f"L{l}.d_w_qkv", rest[off : off + sz].reshape(g_qkv_ref.shape), g_qkv_ref, 1e-4, 2e-4, errs, 0.99999); off += sz
-        g_wo_ref = p.self_attn.o_proj.weight.grad.numpy()
-        sz = g_wo_ref.size
-        test_llm_parity.check_tensor(f"L{l}.d_w_o", rest[off : off + sz].reshape(g_wo_ref.shape), g_wo_ref, 1e-4, 2e-4, errs, 0.99999); off += sz
-        g_gu_ref = torch.cat([p.mlp.gate_proj.weight.grad, p.mlp.up_proj.weight.grad], dim=0).numpy()
-        sz = g_gu_ref.size
-        test_llm_parity.check_tensor(f"L{l}.d_w_gu", rest[off : off + sz].reshape(g_gu_ref.shape), g_gu_ref, 1e-4, 2e-4, errs, 0.99999); off += sz
-        g_wd_ref = p.mlp.down_proj.weight.grad.numpy()
-        sz = g_wd_ref.size
-        test_llm_parity.check_tensor(f"L{l}.d_w_down", rest[off : off + sz].reshape(g_wd_ref.shape), g_wd_ref, 1e-4, 2e-4, errs, 0.99999); off += sz
-    worst = max(errs, key=lambda k: errs[k][1])
-    print(f"[PASS GRPO FP32 + Full-Weight Ref KL] kl_sum={metrics_got[1]:.4f} (ref={kl_sum_ref:.4f}) | worst={worst}: rel={errs[worst][1]:.2e} cos={errs[worst][2]:.5f}\n")
+        d_embed_got = rest[off : off + V * c.hidden_size].reshape(V, c.hidden_size); off += V * c.hidden_size
+        test_llm_parity.check_tensor("d_embed", d_embed_got, pol_model.model.embed_tokens.weight.grad.numpy(), rtol, atol, errs, min_cos)
+        for l in range(c.num_hidden_layers):
+            p = pol_model.model.layers[l]
+            g_qkv_ref = torch.cat([p.self_attn.q_proj.weight.grad, p.self_attn.k_proj.weight.grad, p.self_attn.v_proj.weight.grad], dim=0).numpy()
+            sz = g_qkv_ref.size
+            test_llm_parity.check_tensor(f"L{l}.d_w_qkv", rest[off : off + sz].reshape(g_qkv_ref.shape), g_qkv_ref, rtol, atol, errs, min_cos); off += sz
+            g_wo_ref = p.self_attn.o_proj.weight.grad.numpy()
+            sz = g_wo_ref.size
+            test_llm_parity.check_tensor(f"L{l}.d_w_o", rest[off : off + sz].reshape(g_wo_ref.shape), g_wo_ref, rtol, atol, errs, min_cos); off += sz
+            g_gu_ref = torch.cat([p.mlp.gate_proj.weight.grad, p.mlp.up_proj.weight.grad], dim=0).numpy()
+            sz = g_gu_ref.size
+            test_llm_parity.check_tensor(f"L{l}.d_w_gu", rest[off : off + sz].reshape(g_gu_ref.shape), g_gu_ref, rtol, atol, errs, min_cos); off += sz
+            g_wd_ref = p.mlp.down_proj.weight.grad.numpy()
+            sz = g_wd_ref.size
+            test_llm_parity.check_tensor(f"L{l}.d_w_down", rest[off : off + sz].reshape(g_wd_ref.shape), g_wd_ref, rtol, atol, errs, min_cos); off += sz
+        worst = max(errs, key=lambda k: errs[k][1])
+        print(f"[PASS GRPO {mode_tag} + Full-Weight Ref KL] kl_sum={metrics_got[1]:.4f} (ref={kl_sum_ref:.4f}) | worst={worst}: rel={errs[worst][1]:.2e} cos={errs[worst][2]:.5f}")
+    print()
 
 
 def test_optimizer_and_nan_skip():
@@ -468,6 +474,12 @@ def test_lora_merge_hf_roundtrip_and_ndebug():
         print(f"[PASS Round-Trip + -DNDEBUG] base_loss={l_base:.4f} -> live_LoRA_eval={puffer_eval_loss:.4f} == merged_HF={l_merged:.4f} | periodic ckpt + truncated-file rejection verified!\n")
 
 
+def test_gsm8k_verifier():
+    print("=== [Test 9] C++ GSM8K Answer Verifier ===")
+    subprocess.run([COMP_F32, "gsm8k_verifier"], check=True)
+    print()
+
+
 def main():
     print("================ PUFFERLIB-LLM FULL AUTOMATED TEST SUITE ================\n")
     test_llm_parity.main()
@@ -477,7 +489,8 @@ def main():
     test_optimizer_and_nan_skip()
     test_generation_leftpad_and_rng()
     test_lora_merge_hf_roundtrip_and_ndebug()
-    print("================ ALL 8 AUTOMATED TEST GROUPS PASSED! ================")
+    test_gsm8k_verifier()
+    print("================ ALL 9 AUTOMATED TEST GROUPS PASSED! ================")
 
 
 if __name__ == "__main__":

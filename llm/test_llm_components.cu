@@ -349,8 +349,46 @@ static void cmd_gen_leftpad(const char* mod_p, const char* in_p, const char* out
     gen.free_all(); m.free_all(); be.destroy();
 }
 
+// 5. GSM8K answer extraction verifier test!
+static void cmd_gsm8k_verifier_test() {
+    struct Case { const char* txt; bool expect_found; long long expect_val; int expect_hash; };
+    Case cases[] = {
+        {"Step 1: 5 + 7 = 12.\n#### 12", true, 12, 1},
+        {"Total cost is $1,250.\n#### $1,250", true, 1250, 1},
+        {"Net change: -42.\n#### -42", true, -42, 1},
+        {"Exact dollars: #### 350.00", true, 350, 1},
+        {"Wait #### 10, actually no, #### 1,024.", true, 1024, 1},
+        {"Boxed: #### \\boxed{789}", true, 789, 1},
+        {"Non-integer after hash: #### 12.5", false, 0, 1},
+        {"No hash fallback: 10 + 20 = 30.", true, 30, 0},
+        {"No hash with commas: Total is 12,345 dollars.", true, 12345, 0},
+        {"No hash subtraction: 10-3", true, 3, 0},
+        {"No hash negative: The delta is -17.", true, -17, 0},
+        {"No hash trailing float: 100 / 8 = 12.5", false, 0, 0},
+        {"No hash float then int: 12.5 * 2 = 25", true, 25, 0},
+        {"No numbers at all here.", false, 0, 0},
+    };
+    int n = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < n; i++) {
+        long long val = 0;
+        int hh = -1;
+        bool ok = llm_extract_gsm8k_answer(cases[i].txt, (int)strlen(cases[i].txt), &val, &hh);
+        LLM_CHECK(ok == cases[i].expect_found && hh == cases[i].expect_hash
+            && (!ok || val == cases[i].expect_val),
+            "gsm8k verifier unit test mismatch");
+    }
+    // Long CoT (> 1500 chars) must NOT truncate before ####!
+    char long_buf[2048];
+    memset(long_buf, 'a', 1500);
+    strcpy(long_buf + 1500, "\nTherefore #### 9,876");
+    long long lv = 0; int lhh = 0;
+    bool lok = llm_extract_gsm8k_answer(long_buf, (int)strlen(long_buf), &lv, &lhh);
+    LLM_CHECK(lok && lhh == 1 && lv == 9876, "gsm8k long CoT verifier test failed");
+    printf("[PASS] gsm8k_verifier_test (%d cases + >1500-char CoT)\n", n);
+}
+
 int main(int argc, char** argv) {
-    LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad ...");
+    LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
         LLM_CHECK(argc >= 10, "lora_parity args");
         cmd_lora_parity(argv[2], argv[3], argv[4], argv[5], argv[6], atoi(argv[7]), atoi(argv[8]), (float)atof(argv[9]));
@@ -364,6 +402,8 @@ int main(int argc, char** argv) {
         LLM_CHECK(argc >= 9, "gen_leftpad args");
         cmd_gen_leftpad(argv[2], argv[3], argv[4], atoi(argv[5]), (float)atof(argv[6]),
             (uint64_t)strtoull(argv[7], nullptr, 10), atoi(argv[8]), argc >= 10 ? argv[9] : "auto");
+    } else if (strcmp(argv[1], "gsm8k_verifier") == 0) {
+        cmd_gsm8k_verifier_test();
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }

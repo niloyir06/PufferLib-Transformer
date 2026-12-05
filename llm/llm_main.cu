@@ -169,6 +169,7 @@ int main(int argc, char** argv) {
     const char* out_path = "";
     const char* tokens_csv = "";
     int max_new = 32;
+    int eval_limit = 0;
     float temp = 0.0f;
     LLMTrainConfig tc;
     LLMLoRAConfig lc;
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--out=", &v)) out_path = v;
         else if (match_arg(argv[i], "--tokens=", &v)) tokens_csv = v;
         else if (match_arg(argv[i], "--max-new=", &v)) { max_new = atoi(v); gc.max_new = max_new; }
+        else if (match_arg(argv[i], "--limit=", &v)) eval_limit = atoi(v);
         else if (match_arg(argv[i], "--temp=", &v)) { temp = (float)atof(v); gc.temperature = temp; }
         else if (match_arg(argv[i], "--prompts=", &v)) gc.prompts_per_step = atoi(v);
         else if (match_arg(argv[i], "--group=", &v)) gc.group_size = atoi(v);
@@ -227,8 +229,11 @@ int main(int argc, char** argv) {
     } else if (strcmp(mode, "grpo") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
         run_grpo(model_path, data_path, out_path, tc, lc, gc);
+    } else if (strcmp(mode, "eval_gsm8k") == 0) {
+        LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
+        run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit, tc.backend);
     } else {
-        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo)\n", mode);
+        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k)\n", mode);
         return 1;
     }
     return 0;
