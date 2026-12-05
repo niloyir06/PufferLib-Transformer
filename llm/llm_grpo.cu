@@ -491,7 +491,8 @@ struct GRPOConfig {
 };
 
 static void run_grpo(const char* model_path, const char* prompts_path, const char* out_path,
-        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const GRPOConfig& gc) {
+        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const GRPOConfig& gc,
+        const char* resume_path = "", const char* ckpt_out_path = "") {
     LLMBackend be;
     be.init(tc.backend, 0, true);
 
@@ -640,10 +641,19 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     if (tc.shuffle) llm_shuffle_indices(prompt_perm, bank.num_prompts, shuf_rng);
 
     int p_cursor = 0;
+    int start_step = 0;
+    uint32_t adapter_mode = use_qlora ? 2u : (lc.enabled() ? 1u : 0u);
+    if (resume_path && resume_path[0]) {
+        start_step = opt.load_checkpoint(resume_path, 1u, adapter_mode, lc, cfg,
+            tc.use_muon != 0, &p_cursor, prompt_perm, bank.num_prompts, &shuf_rng);
+        printf("[GRPO] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
+            resume_path, start_step, tc.total_steps, opt.step_count, p_cursor);
+    }
+
     double total_rollout_s = 0.0, total_train_s = 0.0;
     double t_start = llm_wall_time();
 
-    for (int step = 0; step < tc.total_steps; step++) {
+    for (int step = start_step; step < tc.total_steps; step++) {
         double ts0 = llm_wall_time();
         // 1. Assemble B_ro = prompts_per_step * G left-padded prompts
         int step_ans[256];
@@ -812,16 +822,31 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
                 t_ro * 1000.0, t_tr * 1000.0, (double)(B_ro * max_new) / dt);
             fflush(stdout);
         }
+        if (tc.save_interval > 0 && out_path && out_path[0] && (step + 1) % tc.save_interval == 0 && step + 1 < tc.total_steps) {
+            char ckpt_p[512], state_p[528];
+            snprintf(ckpt_p, sizeof(ckpt_p), "%s.step%d", out_path, step + 1);
+            snprintf(state_p, sizeof(state_p), "%s.step%d.pufckpt", out_path, step + 1);
+            printf("[GRPO] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_p, state_p);
+            m.save_weights(ckpt_p);
+            opt.save_checkpoint(state_p, 1u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                step + 1, p_cursor, prompt_perm, bank.num_prompts, shuf_rng);
+        }
     }
 
     double total_wall = llm_wall_time() - t_start;
-    double total_comp_toks = (double)tc.total_steps * B_ro * max_new;
+    int ran_steps = tc.total_steps - start_step;
+    double total_comp_toks = (double)(ran_steps > 0 ? ran_steps : 1) * B_ro * max_new;
     printf("[GRPO DONE] total=%.2fs (rollout=%.2fs, train=%.2fs) | overall=%.0f comp_tok/s | skipped=%d | VRAM=%.2f GB\n",
         total_wall, total_rollout_s, total_train_s, total_comp_toks / total_wall, opt.skipped_steps, used_gb);
 
     if (out_path && out_path[0]) {
         printf("[GRPO] Saving checkpoint -> %s\n", out_path);
         m.save_weights(out_path);
+    }
+    if (ckpt_out_path && ckpt_out_path[0]) {
+        printf("[GRPO] Saving resumable optimizer state -> %s\n", ckpt_out_path);
+        opt.save_checkpoint(ckpt_out_path, 1u, adapter_mode, lc, cfg, tc.use_muon != 0,
+            tc.total_steps, p_cursor, prompt_perm, bank.num_prompts, shuf_rng);
     }
 
     free(prompt_perm);

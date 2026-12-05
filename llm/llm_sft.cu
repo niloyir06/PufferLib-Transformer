@@ -178,7 +178,8 @@ static double eval_sft_shard(LLMModel& m, const SFTShard& ev, int B, int T,
 }
 
 static void run_sft(const char* model_path, const char* data_path, const char* out_path,
-        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const char* eval_data_path = "") {
+        const LLMTrainConfig& tc, const LLMLoRAConfig& lc, const char* eval_data_path = "",
+        const char* resume_path = "", const char* ckpt_out_path = "") {
     LLMBackend be;
     be.init(tc.backend, 0, true);
 
@@ -271,12 +272,21 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     if (tc.shuffle) llm_shuffle_indices(seq_perm, shard.num_seqs, shuf_rng);
 
     int cursor = 0;
+    int start_step = 0;
+    uint32_t adapter_mode = use_qlora ? 2u : (lc.enabled() ? 1u : 0u);
+    if (resume_path && resume_path[0]) {
+        start_step = opt.load_checkpoint(resume_path, 0u, adapter_mode, lc, cfg,
+            tc.use_muon != 0, &cursor, seq_perm, shard.num_seqs, &shuf_rng);
+        printf("[SFT] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
+            resume_path, start_step, tc.total_steps, opt.step_count, cursor);
+    }
+
     double t_start = llm_wall_time();
     double t_measured = 0.0;
     long measured_tokens = 0;
-    int warmup_bench = (tc.total_steps >= 5) ? 2 : 0;
+    int warmup_bench = (tc.total_steps - start_step >= 5) ? (start_step + 2) : start_step;
 
-    for (int step = 0; step < tc.total_steps; step++) {
+    for (int step = start_step; step < tc.total_steps; step++) {
         double ts0 = llm_wall_time();
 
         double total_valid = 0.0;
@@ -346,11 +356,14 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
             fflush(stdout);
         }
         if (tc.save_interval > 0 && (step + 1) % tc.save_interval == 0 && (step + 1) < tc.total_steps) {
-            char ckpt_path[512];
+            char ckpt_path[512], state_path[528];
             if (out_path && out_path[0]) snprintf(ckpt_path, sizeof(ckpt_path), "%s.step%d", out_path, step + 1);
             else snprintf(ckpt_path, sizeof(ckpt_path), "ckpt_step%d.pufllm", step + 1);
-            printf("[SFT] Saving periodic checkpoint -> %s\n", ckpt_path);
+            snprintf(state_path, sizeof(state_path), "%s.pufckpt", ckpt_path);
+            printf("[SFT] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_path, state_path);
             m.save_weights(ckpt_path);
+            opt.save_checkpoint(state_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                step + 1, cursor, seq_perm, shard.num_seqs, shuf_rng);
         }
     }
 
@@ -362,6 +375,11 @@ static void run_sft(const char* model_path, const char* data_path, const char* o
     if (out_path && out_path[0]) {
         printf("[SFT] Saving checkpoint (LoRA merged if active) -> %s\n", out_path);
         m.save_weights(out_path);
+    }
+    if (ckpt_out_path && ckpt_out_path[0]) {
+        printf("[SFT] Saving resumable optimizer state -> %s\n", ckpt_out_path);
+        opt.save_checkpoint(ckpt_out_path, 0u, adapter_mode, lc, cfg, tc.use_muon != 0,
+            tc.total_steps, cursor, seq_perm, shard.num_seqs, shuf_rng);
     }
 
     free(seq_perm);

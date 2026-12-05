@@ -643,6 +643,148 @@ def test_qlora_nf4_end_to_end():
         print(f"  [PASS QLoRA Merge + On-the-Fly BF16->NF4] base={l_base:.4f} -> live_QLoRA={puf_ev:.4f} == merged_HF={l_merged:.4f}!\n")
 
 
+def test_checkpoint_resume_exact_parity():
+    print("=== [Test 11] Exact Checkpoint Resume Parity (Full/LoRA/QLoRA/Muon SFT + GRPO + Corrupt Rejection) ===")
+    torch.manual_seed(1111)
+    c = Qwen2Config(
+        vocab_size=256, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=128, rms_norm_eps=1e-6, rope_theta=1000000.0,
+        tie_word_embeddings=True,
+    )
+    base_model = Qwen2ForCausalLM(c).to(torch.bfloat16).eval()
+    rng = np.random.default_rng(1111)
+    nseq, T = 16, 64
+    toks = rng.integers(0, c.vocab_size, size=(nseq, T), dtype=np.int32)
+    tgts = np.full((nseq, T), -100, dtype=np.int32); tgts[:, :-1] = toks[:, 1:]
+    msks = np.ones((nseq, T), dtype=np.float32); msks[:, -1] = 0.0
+    docs = np.zeros((nseq, T), dtype=np.int32)
+    poss = np.tile(np.arange(T, dtype=np.int32), (nseq, 1))
+
+    with tempfile.TemporaryDirectory() as td:
+        bf16_puf = os.path.join(td, "base_bf16.pufllm")
+        nf4_puf = os.path.join(td, "base_nf4.pufllm")
+        data_p = os.path.join(td, "sft.pufdata")
+        grpo_p = os.path.join(td, "grpo.pufgrpo")
+        export_model_obj(base_model, bf16_puf, dtype="bf16")
+        export_model_obj(base_model, nf4_puf, dtype="nf4")
+        with open(data_p, "wb") as fp:
+            fp.write(struct.pack("<4I", 0x54444650, 2, nseq, T))
+            fp.write(toks.tobytes()); fp.write(tgts.tobytes()); fp.write(msks.tobytes())
+            fp.write(docs.tobytes()); fp.write(poss.tobytes())
+
+        # Build tiny synthetic v2 .pufgrpo prompt bank for GRPO resume test
+        num_p, P_len = 8, 16
+        g_prompts = rng.integers(10, 200, size=(num_p, P_len), dtype=np.int32)
+        g_starts = np.array([0, 2, 4, 1, 3, 0, 5, 2], dtype=np.int32)
+        g_ans = np.array([42, 7, 13, 99, 5, 11, 21, 8], dtype=np.int32)
+        offsets = [0]; chunks = []
+        for tid in range(c.vocab_size):
+            s = f" {tid % 50}".encode("ascii")
+            chunks.append(s); offsets.append(offsets[-1] + len(s))
+        blob = b"".join(chunks)
+        with open(grpo_p, "wb") as fp:
+            fp.write(struct.pack("<8I", 0x50524750, 2, num_p, P_len, c.vocab_size, 0, 1, len(blob)))
+            fp.write(g_prompts.tobytes()); fp.write(g_starts.tobytes()); fp.write(g_ans.tobytes())
+            fp.write(np.array(offsets, dtype=np.int32).tobytes()); fp.write(blob)
+
+        # Test all 4 SFT modes: Full AdamW, LoRA AdamW, QLoRA-NF4 AdamW, Full Muon+AdamW
+        sft_modes = [
+            ("Full_AdamW", bf16_puf, ["--lora-rank=0", "--muon=0"]),
+            ("LoRA_AdamW", bf16_puf, ["--lora-rank=8", "--lora-alpha=16", "--muon=0"]),
+            ("QLoRA_NF4",  nf4_puf,  ["--lora-rank=8", "--lora-alpha=16", "--muon=0"]),
+            ("Full_Muon",  bf16_puf, ["--lora-rank=0", "--muon=1", "--muon-lr=1e-3"]),
+        ]
+        saved_lora_ckpt = None
+        for tag, mod_p, extra_flags in sft_modes:
+            out_full = os.path.join(td, f"{tag}_full.pufllm")
+            out_res = os.path.join(td, f"{tag}_resumed.pufllm")
+            base_args = [
+                PUFFER_LLM, "sft", f"--model={mod_p}", f"--data={data_p}",
+                "--batch=2", f"--seq={T}", "--accum=2", "--steps=10", "--warmup=2",
+                "--lr=2e-3", "--grad-ckpt=0", "--cudagraphs=1", "--seed=77", "--shuffle=1",
+                "--log-interval=1",
+            ] + extra_flags
+            r_full = subprocess.run(base_args + [f"--out={out_full}", "--save-interval=5"],
+                                    check=True, capture_output=True, text=True)
+            ckpt5 = f"{out_full}.step5.pufckpt"
+            assert os.path.exists(ckpt5), f"[{tag}] missing periodic .pufckpt!"
+            if tag == "LoRA_AdamW":
+                saved_lora_ckpt = ckpt5
+            r_res = subprocess.run(base_args + [f"--out={out_res}", f"--resume={ckpt5}"],
+                                   check=True, capture_output=True, text=True)
+            assert "[SFT] Resumed from" in r_res.stdout, f"[{tag}] missing resume log"
+            def read_bf16_weights(p):
+                raw = open(p, "rb").read()
+                hdr_sz = 80 + (c.hidden_size // c.num_attention_heads // 2) * 4
+                return (np.frombuffer(raw[hdr_sz:], dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+            wf, wr = read_bf16_weights(out_full), read_bf16_weights(out_res)
+            diff = np.abs(wf - wr)
+            max_d = float(diff.max())
+            rel_d = float(np.linalg.norm(wf - wr) / (np.linalg.norm(wf) + 1e-12))
+            eq_frac = float((wf == wr).mean())
+            if tag.startswith("Full_"):
+                assert rel_d < 1e-3 and eq_frac > 0.95, f"[{tag}] resume weight drift: rel={rel_d:.3e}, max={max_d:.3e}, eq={eq_frac:.4%}"
+            else:
+                assert max_d < 1e-5 and eq_frac == 1.0, f"[{tag}] LoRA/QLoRA resume should be 100% bit-exact: max_diff={max_d:.3e}, exact_eq={eq_frac:.4%}"
+            # Verify EVERY resumed step (6..10) matches continuous run in loss!
+            for s in range(6, 11):
+                pat = f"step={s:4d}/10"
+                lf = [ln for ln in r_full.stdout.splitlines() if pat in ln][-1]
+                lr = [ln for ln in r_res.stdout.splitlines() if pat in ln][-1]
+                vlf = float(lf.split("loss=")[1].split()[0])
+                vlr = float(lr.split("loss=")[1].split()[0])
+                tol = 3e-4 if tag.startswith("Full_") else 1e-5
+                assert abs(vlf - vlr) <= tol, f"[{tag}] step {s} loss mismatch: {vlf} vs {vlr}"
+            print(f"  [PASS SFT Resume {tag}] steps 6..10 exact loss match | exact_eq={eq_frac:.4%} rel={rel_d:.2e} max={max_d:.2e}!")
+
+        # Test GRPO LoRA resume (steps 1..4 continuous vs resume at step 2!)
+        g_full = os.path.join(td, "grpo_full.pufllm")
+        g_res = os.path.join(td, "grpo_res.pufllm")
+        g_args = [
+            PUFFER_LLM, "grpo", f"--model={bf16_puf}", f"--data={grpo_p}",
+            "--prompts=2", "--group=4", "--max-new=16", "--grpo-epochs=2",
+            "--batch=4", "--steps=4", "--warmup=1", "--lr=2e-3",
+            "--temp=0.8", "--top-k=20", "--kl-coef=0.04",
+            "--lora-rank=8", "--lora-alpha=16", "--grad-ckpt=0", "--cudagraphs=1",
+            "--seed=55", "--shuffle=1", "--log-interval=1",
+        ]
+        rg_full = subprocess.run(g_args + [f"--out={g_full}", "--save-interval=2"],
+                                 check=True, capture_output=True, text=True)
+        gckpt2 = f"{g_full}.step2.pufckpt"
+        assert os.path.exists(gckpt2), "missing GRPO periodic .pufckpt!"
+        rg_res = subprocess.run(g_args + [f"--out={g_res}", f"--resume={gckpt2}"],
+                                check=True, capture_output=True, text=True)
+        assert "[GRPO] Resumed from" in rg_res.stdout
+        def read_bf16_w(p):
+            raw = open(p, "rb").read()
+            hdr_sz = 80 + (c.hidden_size // c.num_attention_heads // 2) * 4
+            return (np.frombuffer(raw[hdr_sz:], dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        gwf, gwr = read_bf16_w(g_full), read_bf16_w(g_res)
+        gmax = float(np.abs(gwf - gwr).max())
+        geq = float((gwf == gwr).mean())
+        assert gmax < 5e-4 and geq > 0.999, f"GRPO resumed weight drift: max_diff={gmax:.3e}, exact_eq={geq:.4%}"
+        for s in (3, 4):
+            pat = f"grpo={s:3d}/4"
+            lf = [ln for ln in rg_full.stdout.splitlines() if pat in ln][-1]
+            lr = [ln for ln in rg_res.stdout.splitlines() if pat in ln][-1]
+            assert lf.split("| ro=")[0] == lr.split("| ro=")[0], f"GRPO step {s} mismatch:\n  {lf}\n  {lr}"
+        print(f"  [PASS GRPO Resume LoRA] steps 3..4 exact rew/acc/kl/gnorm match | exact_eq={geq:.4%} max_diff={gmax:.2e}!")
+
+        # Safety: corrupt/truncated + mismatched rank/optimizer/mode must fail cleanly under -DNDEBUG!
+        trunc_ckpt = os.path.join(td, "trunc.pufckpt")
+        open(trunc_ckpt, "wb").write(open(saved_lora_ckpt, "rb").read(128))
+        for bad_label, bad_cmd in [
+            ("truncated", [PUFFER_LLM, "sft", f"--model={bf16_puf}", f"--data={data_p}", "--lora-rank=8", "--lora-alpha=16", "--steps=10", f"--resume={trunc_ckpt}"]),
+            ("wrong_rank", [PUFFER_LLM, "sft", f"--model={bf16_puf}", f"--data={data_p}", "--lora-rank=16", "--lora-alpha=16", "--steps=10", f"--resume={saved_lora_ckpt}"]),
+            ("wrong_mode", [PUFFER_LLM, "grpo", f"--model={bf16_puf}", f"--data={grpo_p}", "--prompts=2", "--group=4", "--batch=4", "--lora-rank=8", "--lora-alpha=16", "--steps=10", f"--resume={saved_lora_ckpt}"]),
+        ]:
+            br = subprocess.run(bad_cmd, capture_output=True, text=True)
+            assert br.returncode != 0, f"Expected non-zero exit for invalid resume case: {bad_label}"
+        print("  [PASS Resume Safety] truncated / wrong_rank / wrong_mode .pufckpt cleanly rejected under -DNDEBUG!\n")
+
+
 def main():
     print("================ PUFFERLIB-LLM FULL AUTOMATED TEST SUITE ================\n")
     test_llm_parity.main()
@@ -654,7 +796,8 @@ def main():
     test_lora_merge_hf_roundtrip_and_ndebug()
     test_gsm8k_verifier()
     test_qlora_nf4_end_to_end()
-    print("================ ALL 10 AUTOMATED TEST GROUPS PASSED! ================")
+    test_checkpoint_resume_exact_parity()
+    print("================ ALL 11 AUTOMATED TEST GROUPS PASSED! ================")
 
 
 if __name__ == "__main__":

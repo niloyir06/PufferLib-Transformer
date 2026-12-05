@@ -173,6 +173,8 @@ int main(int argc, char** argv) {
     const char* data_path = "";
     const char* eval_data_path = "";
     const char* out_path = "";
+    const char* resume_path = "";
+    const char* ckpt_out_path = "";
     const char* tokens_csv = "";
     int max_new = 32;
     int eval_limit = 0;
@@ -189,6 +191,8 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--data=", &v)) data_path = v;
         else if (match_arg(argv[i], "--eval-data=", &v)) eval_data_path = v;
         else if (match_arg(argv[i], "--out=", &v)) out_path = v;
+        else if (match_arg(argv[i], "--resume=", &v)) resume_path = v;
+        else if (match_arg(argv[i], "--ckpt-out=", &v)) ckpt_out_path = v;
         else if (match_arg(argv[i], "--tokens=", &v)) tokens_csv = v;
         else if (match_arg(argv[i], "--max-new=", &v)) { max_new = atoi(v); gc.max_new = max_new; }
         else if (match_arg(argv[i], "--limit=", &v)) eval_limit = atoi(v);
@@ -230,7 +234,7 @@ int main(int argc, char** argv) {
 
     if (strcmp(mode, "sft") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "sft requires --model and --data");
-        run_sft(model_path, data_path, out_path, tc, lc, eval_data_path);
+        run_sft(model_path, data_path, out_path, tc, lc, eval_data_path, resume_path, ckpt_out_path);
     } else if (strcmp(mode, "bench") == 0) {
         LLM_CHECK(model_path[0], "bench requires --model");
         run_bench(model_path, tc, lc);
@@ -240,7 +244,7 @@ int main(int argc, char** argv) {
             (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
     } else if (strcmp(mode, "grpo") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
-        run_grpo(model_path, data_path, out_path, tc, lc, gc);
+        run_grpo(model_path, data_path, out_path, tc, lc, gc, resume_path, ckpt_out_path);
     } else if (strcmp(mode, "eval_gsm8k") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
         run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit,

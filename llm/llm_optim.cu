@@ -50,6 +50,35 @@ __global__ void llm_init_master_kernel(float* __restrict__ master,
     if (i < n) master[i] = llm_to_f32(w[i]);
 }
 
+__global__ void llm_sync_from_master_kernel(llm_t* __restrict__ w,
+        const float* __restrict__ master, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) w[i] = llm_from_f32(master[i]);
+}
+
+static constexpr uint32_t PUFCKPT_MAGIC = 0x544B4350u; // "PCKT"
+static constexpr uint32_t PUFCKPT_VERSION = 1u;
+
+struct LLMCkptHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t train_mode;      // 0 = sft, 1 = grpo
+    uint32_t adapter_mode;    // 0 = full, 1 = lora, 2 = qlora
+    int32_t  lora_rank;
+    float    lora_alpha;
+    int32_t  next_step;
+    int32_t  opt_step_count;
+    int32_t  opt_skipped_steps;
+    int32_t  data_cursor;
+    int32_t  perm_len;
+    uint32_t num_entries;
+    uint32_t use_muon;
+    uint32_t _pad;
+    uint64_t shuf_rng;
+    uint64_t state_bytes;
+    LLMModelConfig cfg;
+};
+
 __global__ void llm_adamw_step_llm_grad_kernel(llm_t* __restrict__ w,
         float* __restrict__ master, float* __restrict__ m, float* __restrict__ v,
         const llm_t* __restrict__ g, size_t n,
@@ -298,6 +327,102 @@ struct LLMOptimizer {
             }
         }
         return gnorm;
+    }
+
+    void save_checkpoint(const char* path, uint32_t train_mode, uint32_t adapter_mode,
+            const LLMLoRAConfig& lc, const LLMModelConfig& cfg, bool use_muon,
+            int next_step, int data_cursor, const int* perm, int perm_len, uint64_t shuf_rng) const {
+        FILE* fp = fopen(path, "wb");
+        LLM_CHECK(fp != nullptr, "failed to open .pufckpt for writing");
+        LLMCkptHeader hdr{};
+        hdr.magic = PUFCKPT_MAGIC;
+        hdr.version = PUFCKPT_VERSION;
+        hdr.train_mode = train_mode;
+        hdr.adapter_mode = adapter_mode;
+        hdr.lora_rank = lc.rank;
+        hdr.lora_alpha = lc.alpha;
+        hdr.next_step = next_step;
+        hdr.opt_step_count = step_count;
+        hdr.opt_skipped_steps = skipped_steps;
+        hdr.data_cursor = data_cursor;
+        hdr.perm_len = perm_len;
+        hdr.num_entries = (uint32_t)entries.size();
+        hdr.use_muon = use_muon ? 1u : 0u;
+        hdr.shuf_rng = shuf_rng;
+        hdr.state_bytes = (uint64_t)state_alloc.total_bytes;
+        hdr.cfg = cfg;
+        LLM_FWRITE(&hdr, sizeof(hdr), 1, fp);
+        if (perm_len > 0 && perm) {
+            LLM_FWRITE(perm, sizeof(int), (size_t)perm_len, fp);
+        }
+        const size_t chunk_bytes = 16ull * 1024ull * 1024ull;
+        void* hbuf = malloc(chunk_bytes);
+        LLM_CHECK(hbuf != nullptr, "malloc failed in save_checkpoint");
+        size_t rem = state_alloc.total_bytes;
+        const char* dp = (const char*)state_alloc.base;
+        while (rem > 0) {
+            size_t n = rem < chunk_bytes ? rem : chunk_bytes;
+            LLM_CUDA_CHECK(cudaMemcpy(hbuf, dp, n, cudaMemcpyDeviceToHost));
+            LLM_FWRITE(hbuf, 1, n, fp);
+            dp += n;
+            rem -= n;
+        }
+        free(hbuf);
+        fclose(fp);
+    }
+
+    int load_checkpoint(const char* path, uint32_t train_mode, uint32_t adapter_mode,
+            const LLMLoRAConfig& lc, const LLMModelConfig& cfg, bool use_muon,
+            int* out_cursor, int* perm, int expected_perm_len, uint64_t* out_shuf_rng) {
+        FILE* fp = fopen(path, "rb");
+        LLM_CHECK(fp != nullptr, "failed to open .pufckpt for reading");
+        LLMCkptHeader hdr{};
+        LLM_FREAD(&hdr, sizeof(hdr), 1, fp);
+        LLM_CHECK(hdr.magic == PUFCKPT_MAGIC && hdr.version == PUFCKPT_VERSION,
+            "bad .pufckpt magic/version");
+        LLM_CHECK(hdr.train_mode == train_mode, "checkpoint train_mode mismatch (sft vs grpo)");
+        LLM_CHECK(hdr.adapter_mode == adapter_mode, "checkpoint adapter_mode mismatch (full vs lora vs qlora)");
+        LLM_CHECK(hdr.lora_rank == lc.rank && fabsf(hdr.lora_alpha - lc.alpha) < 1e-5f,
+            "checkpoint LoRA rank/alpha mismatch");
+        LLM_CHECK(hdr.use_muon == (use_muon ? 1u : 0u), "checkpoint optimizer mismatch (AdamW vs Muon)");
+        LLM_CHECK(hdr.num_entries == (uint32_t)entries.size() && hdr.state_bytes == (uint64_t)state_alloc.total_bytes,
+            "checkpoint optimizer state size mismatch");
+        LLM_CHECK(hdr.cfg.vocab_size == cfg.vocab_size && hdr.cfg.hidden_size == cfg.hidden_size &&
+            hdr.cfg.num_layers == cfg.num_layers && hdr.cfg.num_heads == cfg.num_heads &&
+            hdr.cfg.num_kv_heads == cfg.num_kv_heads && hdr.cfg.head_dim == cfg.head_dim &&
+            hdr.cfg.intermediate_size == cfg.intermediate_size,
+            "checkpoint model config mismatch");
+        LLM_CHECK(hdr.perm_len == expected_perm_len, "checkpoint dataset size mismatch");
+        if (hdr.perm_len > 0 && perm) {
+            LLM_FREAD(perm, sizeof(int), (size_t)hdr.perm_len, fp);
+        }
+        const size_t chunk_bytes = 16ull * 1024ull * 1024ull;
+        void* hbuf = malloc(chunk_bytes);
+        LLM_CHECK(hbuf != nullptr, "malloc failed in load_checkpoint");
+        size_t rem = state_alloc.total_bytes;
+        char* dp = (char*)state_alloc.base;
+        while (rem > 0) {
+            size_t n = rem < chunk_bytes ? rem : chunk_bytes;
+            LLM_FREAD(hbuf, 1, n, fp);
+            LLM_CUDA_CHECK(cudaMemcpy(dp, hbuf, n, cudaMemcpyHostToDevice));
+            dp += n;
+            rem -= n;
+        }
+        free(hbuf);
+        fclose(fp);
+
+        int np = (int)entries.size();
+        for (int i = 0; i < np; i++) {
+            llm_sync_from_master_kernel<<<llm_grid((long)entries[i].elems), LLM_BLOCK_SIZE>>>(
+                entries[i].weight, masters[i], entries[i].elems);
+        }
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+        step_count = hdr.opt_step_count;
+        skipped_steps = hdr.opt_skipped_steps;
+        if (out_cursor) *out_cursor = hdr.data_cursor;
+        if (out_shuf_rng) *out_shuf_rng = hdr.shuf_rng;
+        return hdr.next_step;
     }
 
     void destroy() {
