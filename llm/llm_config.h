@@ -98,8 +98,8 @@ struct LLMTrainConfig {
     int   warmup_steps = 20;
     int   grad_checkpoint = 1;
     int   use_muon = 0;
-    int   ce_chunk_tokens = 256;
-    int   use_cudagraphs = 0;
+    int   ce_chunk_tokens = 512;
+    int   use_cudagraphs = 1;
     int   gpus = 1;
     int   seed = 73;
     int   log_interval = 10;

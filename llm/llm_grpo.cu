@@ -92,7 +92,7 @@ struct GRPOPromptBank {
     }
 };
 
-// Forward-only logprob extraction over chunk of logits (C, V) for target tokens.
+// Forward-only logprob extraction over chunk of logits (C, V) — 1-pass online softmax + uint4!
 __global__ void llm_logprob_chunk_kernel(
         float* __restrict__ out_lp,
         const llm_t* __restrict__ logits,
@@ -100,6 +100,9 @@ __global__ void llm_logprob_chunk_kernel(
         const float* __restrict__ mask,
         int C, int V, float inv_T) {
     __shared__ float smem[32];
+#if !defined(LLM_PRECISION_FLOAT)
+    __shared__ float smem2[32];
+#endif
     int r = blockIdx.x;
     if (r >= C) return;
     int tgt = targets[r];
@@ -108,6 +111,40 @@ __global__ void llm_logprob_chunk_kernel(
         return;
     }
     const llm_t* row = logits + (long)r * V;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((V & 7) == 0) {
+        int V8 = V >> 3;
+        const uint4* r8 = (const uint4*)row;
+        float inv_T_log2 = inv_T * LLM_LOG2E;
+        float m_loc = -1e30f, s_loc = 0.0f;
+        for (int i = threadIdx.x; i < V8; i += blockDim.x) {
+            uint4 raw = __ldg(r8 + i);
+            const __nv_bfloat162* p = (const __nv_bfloat162*)&raw;
+            float vals[8], m_c = -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 f = __bfloat1622float2(p[k]);
+                vals[2 * k]     = f.x * inv_T_log2;
+                vals[2 * k + 1] = f.y * inv_T_log2;
+                m_c = fmaxf(m_c, fmaxf(vals[2 * k], vals[2 * k + 1]));
+            }
+            float m_new = fmaxf(m_loc, m_c);
+            float alpha = (m_loc <= -1e29f) ? 0.0f : exp2f(m_loc - m_new);
+            float es = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) es += exp2f(vals[j] - m_new);
+            s_loc = s_loc * alpha + es;
+            m_loc = m_new;
+        }
+        float m_blk = llm_block_max(m_loc, smem);
+        float s_blk = llm_block_sum((m_loc <= -1e29f) ? 0.0f : (s_loc * exp2f(m_loc - m_blk)), smem2);
+        if (threadIdx.x == 0) {
+            float lse_nat = (m_blk + log2f(s_blk)) * (1.0f / LLM_LOG2E);
+            out_lp[r] = __bfloat162float(row[tgt]) * inv_T - lse_nat;
+        }
+        return;
+    }
+#endif
     float max_v = -1e30f;
     for (int v = threadIdx.x; v < V; v += blockDim.x) {
         max_v = fmaxf(max_v, llm_to_f32(row[v]) * inv_T);
@@ -123,8 +160,7 @@ __global__ void llm_logprob_chunk_kernel(
     }
 }
 
-// Fused Chunked GRPO + Schulman KL Backward (writes d_logits in-place into logits_chunk!).
-// Accumulates metrics: [0]=pg_loss_sum, [1]=kl_sum, [2]=clip_count.
+// Fused Chunked GRPO + Schulman KL Backward (2-pass online softmax + 128-bit uint4 + exp2f!).
 __global__ void llm_grpo_chunk_bwd_kernel(
         llm_t* __restrict__ logits,
         const int* __restrict__ targets,
@@ -133,8 +169,12 @@ __global__ void llm_grpo_chunk_bwd_kernel(
         const float* __restrict__ ref_lp,
         const float* __restrict__ adv,
         float* __restrict__ metrics_out,
-        int C, int V, float inv_T, float clip_eps, float kl_coef, float grad_scale) {
+        int C, int V, float inv_T, float clip_eps, float kl_coef,
+        float grad_scale_val, const float* __restrict__ grad_scale_d) {
     __shared__ float smem[32];
+#if !defined(LLM_PRECISION_FLOAT)
+    __shared__ float smem2[32];
+#endif
     int r = blockIdx.x;
     if (r >= C) return;
 
@@ -144,10 +184,94 @@ __global__ void llm_grpo_chunk_bwd_kernel(
     llm_t* row = logits + (long)r * V;
 
     if (!valid) {
+#if !defined(LLM_PRECISION_FLOAT)
+        if ((V & 7) == 0) {
+            uint4 z = make_uint4(0, 0, 0, 0);
+            uint4* r8 = (uint4*)row;
+            int V8 = V >> 3;
+            for (int v = threadIdx.x; v < V8; v += blockDim.x) r8[v] = z;
+            return;
+        }
+#endif
         llm_t z = llm_from_f32(0.0f);
         for (int v = threadIdx.x; v < V; v += blockDim.x) row[v] = z;
         return;
     }
+
+    float grad_scale = grad_scale_d ? grad_scale_d[0] : grad_scale_val;
+
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((V & 7) == 0) {
+        int V8 = V >> 3;
+        uint4* r8 = (uint4*)row;
+        float inv_T_log2 = inv_T * LLM_LOG2E;
+        float m_loc = -1e30f, s_loc = 0.0f;
+        for (int i = threadIdx.x; i < V8; i += blockDim.x) {
+            uint4 raw = __ldg(r8 + i);
+            const __nv_bfloat162* p = (const __nv_bfloat162*)&raw;
+            float vals[8], m_c = -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 f = __bfloat1622float2(p[k]);
+                vals[2 * k]     = f.x * inv_T_log2;
+                vals[2 * k + 1] = f.y * inv_T_log2;
+                m_c = fmaxf(m_c, fmaxf(vals[2 * k], vals[2 * k + 1]));
+            }
+            float m_new = fmaxf(m_loc, m_c);
+            float alpha = (m_loc <= -1e29f) ? 0.0f : exp2f(m_loc - m_new);
+            float es = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) es += exp2f(vals[j] - m_new);
+            s_loc = s_loc * alpha + es;
+            m_loc = m_new;
+        }
+        float m_blk = llm_block_max(m_loc, smem);
+        float s_blk = llm_block_sum((m_loc <= -1e29f) ? 0.0f : (s_loc * exp2f(m_loc - m_blk)), smem2);
+        float lse_nat = (m_blk + log2f(s_blk)) * (1.0f / LLM_LOG2E);
+        float inv_s = 1.0f / s_blk;
+        float cur_lp = __bfloat162float(row[tgt]) * inv_T - lse_nat;
+
+        float a = adv[r];
+        float olp = old_lp[r];
+        float log_ratio = fminf(fmaxf(cur_lp - olp, -10.0f), 10.0f);
+        float ratio = __expf(log_ratio);
+        bool clipped = (a > 0.0f && ratio > 1.0f + clip_eps) || (a < 0.0f && ratio < 1.0f - clip_eps);
+        float d_pg_dlp = clipped ? 0.0f : (-ratio * a);
+
+        float kl_val = 0.0f, d_kl_dlp = 0.0f;
+        if (kl_coef > 0.0f && ref_lp != nullptr) {
+            float diff = fminf(fmaxf(ref_lp[r] - cur_lp, -10.0f), 10.0f);
+            float exp_diff = __expf(diff);
+            kl_val = exp_diff - diff - 1.0f;
+            d_kl_dlp = 1.0f - exp_diff;
+        }
+        if (threadIdx.x == 0 && metrics_out) {
+            float r_clip = fminf(fmaxf(ratio, 1.0f - clip_eps), 1.0f + clip_eps);
+            float pg = -fminf(ratio * a, r_clip * a);
+            atomicAdd(&metrics_out[0], pg * msk);
+            atomicAdd(&metrics_out[1], kl_val * msk);
+            if (clipped) atomicAdd(&metrics_out[2], 1.0f);
+        }
+        float g_lp_scaled = (d_pg_dlp + kl_coef * d_kl_dlp) * grad_scale * msk * inv_T;
+        __syncthreads(); // ensure all threads finished reading row[tgt] before in-place overwrite
+        int tgt8 = tgt >> 3, tgt_rem = tgt & 7;
+        for (int i = threadIdx.x; i < V8; i += blockDim.x) {
+            uint4 raw = r8[i];
+            __nv_bfloat162* p = (__nv_bfloat162*)&raw;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 f = __bfloat1622float2(p[k]);
+                float p0 = exp2f(f.x * inv_T_log2 - m_blk) * inv_s;
+                float p1 = exp2f(f.y * inv_T_log2 - m_blk) * inv_s;
+                float d0 = ((i == tgt8 && 2 * k == tgt_rem) ? 1.0f : 0.0f) - p0;
+                float d1 = ((i == tgt8 && 2 * k + 1 == tgt_rem) ? 1.0f : 0.0f) - p1;
+                p[k] = __floats2bfloat162_rn(g_lp_scaled * d0, g_lp_scaled * d1);
+            }
+            r8[i] = raw;
+        }
+        return;
+    }
+#endif
 
     float max_v = -1e30f;
     for (int v = threadIdx.x; v < V; v += blockDim.x) {
@@ -188,8 +312,8 @@ __global__ void llm_grpo_chunk_bwd_kernel(
         if (clipped) atomicAdd(&metrics_out[2], 1.0f);
     }
 
-    // dL/dz_v = g_lp * inv_T * (1_{v==tgt} - p_v)
     float g_lp_scaled = (d_pg_dlp + kl_coef * d_kl_dlp) * grad_scale * msk * inv_T;
+    __syncthreads(); // ensure all threads finished reading row[tgt] before in-place overwrite
     for (int v = threadIdx.x; v < V; v += blockDim.x) {
         float p = __expf(llm_to_f32(row[v]) * inv_T - max_v) * inv_sum;
         float dz = g_lp_scaled * ((v == tgt ? 1.0f : 0.0f) - p);
@@ -211,23 +335,19 @@ static void model_compute_logprobs(LLMModel& m, const int* tokens_d, const int* 
     for (int c = 0; c < N; c += m.ce_chunk) {
         int cn = (c + m.ce_chunk <= N) ? m.ce_chunk : (N - c);
         m.be->linear_fwd(m.h_final + (long)c * H, m.lm_head, m.logits_chunk, cn, V, H, stream);
-        llm_logprob_chunk_kernel<<<cn, 256, 0, stream>>>(
+        llm_logprob_chunk_kernel<<<cn, 512, 0, stream>>>(
             out_lp_d + c, m.logits_chunk, targets_d + c, mask_d + c, cn, V, inv_T);
     }
 }
 
-// Forward + GRPO Backward over one micro-batch (B, T) reusing LLMModel's exact backward machinery!
+// Forward + GRPO Backward over one micro-batch (B, T) reusing LLMModel's shared layers_backward!
 static void model_grpo_forward_backward(LLMModel& m,
         const int* tokens_d, const int* targets_d, const float* mask_d,
         const float* old_lp_d, const float* ref_lp_d, const float* adv_d,
         float* metrics_d, int B, int T, float inv_T, float clip_eps, float kl_coef,
-        float grad_scale, cudaStream_t stream) {
+        float grad_scale_val, const float* grad_scale_d, cudaStream_t stream) {
     int L = m.cfg.num_layers, H = m.cfg.hidden_size, V = m.cfg.vocab_size;
-    int nh = m.cfg.num_heads, nkv = m.cfg.num_kv_heads, d = m.cfg.head_dim;
-    int q_dim = m.cfg.q_dim(), kv_dim = m.cfg.kv_dim(), qkv_dim = m.cfg.qkv_dim(), F = m.cfg.intermediate_size;
-    int group = m.cfg.group_size();
     int N = B * T;
-    float scale = 1.0f / sqrtf((float)d);
 
     llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
         m.x_in[0], m.embed, tokens_d, N, H);
@@ -240,10 +360,10 @@ static void model_grpo_forward_backward(LLMModel& m,
     for (int c = 0; c < N; c += m.ce_chunk) {
         int cn = (c + m.ce_chunk <= N) ? m.ce_chunk : (N - c);
         m.be->linear_fwd(m.h_final + (long)c * H, m.lm_head, m.logits_chunk, cn, V, H, stream);
-        llm_grpo_chunk_bwd_kernel<<<cn, 256, 0, stream>>>(
+        llm_grpo_chunk_bwd_kernel<<<cn, 512, 0, stream>>>(
             m.logits_chunk, targets_d + c, mask_d + c, old_lp_d + c,
             ref_lp_d ? (ref_lp_d + c) : nullptr, adv_d + c, metrics_d,
-            cn, V, inv_T, clip_eps, kl_coef, grad_scale);
+            cn, V, inv_T, clip_eps, kl_coef, grad_scale_val, grad_scale_d);
         m.be->linear_bwd_dx(m.logits_chunk, m.lm_head, m.tmp_h + (long)c * H, cn, V, H, stream);
         if (m.d_lm_head) {
             float beta_lm = (m.cfg.tie_word_embeddings && c == 0) ? 0.0f : 1.0f;
@@ -251,91 +371,7 @@ static void model_grpo_forward_backward(LLMModel& m,
         }
     }
 
-    launch_llm_rmsnorm_bwd(m.grad_buf[0], m.d_final_norm_f32, m.tmp_h, m.x_in[L], m.final_norm,
-        m.inv_rms_final, nullptr, N, H, stream);
-
-    bool do_full = (m.grads != nullptr);
-    bool do_lora = m.lora_cfg.enabled() && !m.bypass_lora;
-    int ping = 0;
-    for (int l = L - 1; l >= 0; l--) {
-        int slot = m.grad_checkpoint ? 0 : l;
-        LLMLayerActs& a = m.acts[slot];
-        LLMLayerWeights& w = m.layers[l];
-        if (m.grad_checkpoint) m.layer_forward(l, m.x_in[l], m.tmp_h, a, B, T, stream);
-
-        llm_t* g_cur = m.grad_buf[ping];
-        llm_t* g_nxt = m.grad_buf[1 - ping];
-
-        if (do_full) m.be->linear_bwd_dw_async(g_cur, a.ffn_act, m.grads[l].w_down, N, H, F, stream, 1.0f, 1.0f);
-        m.be->linear_bwd_dx(g_cur, w.w_down, m.d_ffn_act, N, H, F, stream);
-        if (do_lora) m.lora_bwd(g_cur, a.ffn_act, m.lora[l].Ad, m.lora[l].Bd, m.lora_grads[l].Ad, m.lora_grads[l].Bd, m.d_ffn_act, N, H, F, H, 0, stream);
-
-        llm_swiglu_bwd_kernel<<<llm_grid((long)N * F), LLM_BLOCK_SIZE, 0, stream>>>(m.d_ffn_pre, m.d_ffn_act, a.ffn_pre, N, F);
-        if (do_full) m.be->linear_bwd_dw_async(m.d_ffn_pre, a.u2, m.grads[l].w_gate_up, N, 2 * F, H, stream, 1.0f, 1.0f);
-        m.be->linear_bwd_dx(m.d_ffn_pre, w.w_gate_up, m.tmp_h, N, 2 * F, H, stream);
-        if (do_lora) {
-            m.lora_bwd(m.d_ffn_pre, a.u2, m.lora[l].Ag, m.lora[l].Bg, m.lora_grads[l].Ag, m.lora_grads[l].Bg, m.tmp_h, N, F, H, 2 * F, 0, stream);
-            m.lora_bwd(m.d_ffn_pre, a.u2, m.lora[l].Au, m.lora[l].Bu, m.lora_grads[l].Au, m.lora_grads[l].Bu, m.tmp_h, N, F, H, 2 * F, F, stream);
-        }
-        launch_llm_rmsnorm_bwd(m.d_x_mid, do_full ? m.grads[l].norm2_f32 : nullptr,
-            m.tmp_h, a.x_mid, w.norm2, a.inv_rms2, g_cur, N, H, stream);
-
-        if (do_full) m.be->linear_bwd_dw_async(m.d_x_mid, a.o_flat, m.grads[l].w_o, N, H, q_dim, stream, 1.0f, 1.0f);
-        m.be->linear_bwd_dx(m.d_x_mid, w.w_o, m.tmp_qdim, N, H, q_dim, stream);
-        if (do_lora) m.lora_bwd(m.d_x_mid, a.o_flat, m.lora[l].Ao, m.lora[l].Bo, m.lora_grads[l].Ao, m.lora_grads[l].Bo, m.tmp_qdim, N, H, q_dim, H, 0, stream);
-
-#if !defined(LLM_PRECISION_FLOAT)
-        if (m.use_flash_path) {
-            launch_llm_flash_bwd(m.dQ, m.dK, m.dV, m.bwd_D, a.Q, a.K, a.V, a.o_flat, m.tmp_qdim, a.lse,
-                B, nh, nkv, T, d, scale, stream);
-        } else
-#endif
-        {
-            long long s_td = (long long)T * d, s_tt = (long long)T * T;
-            int BKV = B * nkv;
-            llm_flat_to_heads_kernel<<<llm_grid((long)N * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(m.tmp_o, m.tmp_qdim, B, nh, T, d);
-            for (int gi = 0; gi < group; gi++) {
-                float beta = (gi == 0) ? 0.0f : 1.0f;
-                m.be->gemm_strided_batched(true, false, T, d, T, a.P + (long)gi * s_tt, (long long)group * s_tt, m.tmp_o + (long)gi * s_td, (long long)group * s_td, m.dV, s_td, BKV, stream, 1.0f, beta);
-                m.be->gemm_strided_batched(false, true, T, T, d, m.tmp_o + (long)gi * s_td, (long long)group * s_td, a.V, s_td, m.dP + (long)gi * s_tt, (long long)group * s_tt, BKV, stream, 1.0f, 0.0f);
-            }
-            llm_causal_softmax_bwd_kernel<<<(B * nh * T + 7) / 8, 256, 0, stream>>>(m.dP, a.P, m.dP, B, nh, T, scale);
-            for (int gi = 0; gi < group; gi++) {
-                float beta = (gi == 0) ? 0.0f : 1.0f;
-                m.be->gemm_strided_batched(false, false, T, d, T, m.dP + (long)gi * s_tt, (long long)group * s_tt, a.K, s_td, m.dQ + (long)gi * s_td, (long long)group * s_td, BKV, stream, 1.0f, 0.0f);
-                m.be->gemm_strided_batched(true, false, T, d, T, m.dP + (long)gi * s_tt, (long long)group * s_tt, a.Q + (long)gi * s_td, (long long)group * s_td, m.dK, s_td, BKV, stream, 1.0f, beta);
-            }
-        }
-
-        llm_qkv_prep_bwd_kernel<<<(B * nh * T + 7) / 8, 256, 0, stream>>>(
-            m.d_qkv, do_full ? m.grads[l].q_norm_f32 : nullptr, do_full ? m.grads[l].k_norm_f32 : nullptr,
-            m.dQ, m.dK, m.dV, a.qkv, w.b_qkv, w.q_norm, w.k_norm, a.inv_rms_q, a.inv_rms_k,
-            B, T, nh, nkv, d, m.cfg.rope_theta, 0);
-        if (do_full && m.cfg.has_qkv_bias && m.grads[l].b_qkv_f32) {
-            llm_bias_bwd_kernel<<<(qkv_dim + 7) / 8, 256, 0, stream>>>(m.grads[l].b_qkv_f32, m.d_qkv, N, qkv_dim);
-        }
-        if (do_full) m.be->linear_bwd_dw_async(m.d_qkv, a.u1, m.grads[l].w_qkv, N, qkv_dim, H, stream, 1.0f, 1.0f);
-        m.be->linear_bwd_dx(m.d_qkv, w.w_qkv, m.tmp_h, N, qkv_dim, H, stream);
-        if (do_lora) {
-            m.lora_bwd(m.d_qkv, a.u1, m.lora[l].Aq, m.lora[l].Bq, m.lora_grads[l].Aq, m.lora_grads[l].Bq, m.tmp_h, N, q_dim, H, qkv_dim, 0, stream);
-            m.lora_bwd(m.d_qkv, a.u1, m.lora[l].Ak, m.lora[l].Bk, m.lora_grads[l].Ak, m.lora_grads[l].Bk, m.tmp_h, N, kv_dim, H, qkv_dim, q_dim, stream);
-            m.lora_bwd(m.d_qkv, a.u1, m.lora[l].Av, m.lora[l].Bv, m.lora_grads[l].Av, m.lora_grads[l].Bv, m.tmp_h, N, kv_dim, H, qkv_dim, q_dim + kv_dim, stream);
-        }
-        launch_llm_rmsnorm_bwd(g_nxt, do_full ? m.grads[l].norm1_f32 : nullptr,
-            m.tmp_h, m.x_in[l], w.norm1, a.inv_rms1, m.d_x_mid, N, H, stream);
-
-        if (do_full) m.be->dw_join(stream);
-        ping = 1 - ping;
-    }
-
-    if (m.d_embed_f32) {
-        llm_embed_bwd_f32_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
-            m.d_embed_f32, m.grad_buf[ping], tokens_d, N, H);
-        if (m.cfg.tie_word_embeddings && m.d_lm_head) {
-            llm_add_llm_to_f32_kernel<<<llm_grid((long)V * H), LLM_BLOCK_SIZE, 0, stream>>>(
-                m.d_embed_f32, m.d_lm_head, (long)V * H);
-        }
-    }
+    m.layers_backward(tokens_d, B, T, stream);
 }
 
 struct GRPOConfig {
@@ -399,18 +435,63 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     float* h_rewards = (float*)malloc((size_t)B_ro * sizeof(float));
 
     // Device microbatch buffers (+ full batch ref_lp buffer)
+    cudaStream_t grpo_stream = nullptr;
+    LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&grpo_stream, cudaStreamNonBlocking));
+
     size_t N_mb = (size_t)B_tr * T_full;
     int *d_tok = nullptr, *d_tgt = nullptr;
-    float *d_msk = nullptr, *d_olp = nullptr, *d_adv = nullptr, *d_ref_all = nullptr, *d_metrics = nullptr;
+    float *d_msk = nullptr, *d_olp = nullptr, *d_adv = nullptr, *d_ref_mb = nullptr;
+    float *d_ref_all = nullptr, *d_metrics = nullptr, *d_grad_scale = nullptr;
     LLM_CUDA_CHECK(cudaMalloc(&d_tok, N_mb * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_tgt, N_mb * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_msk, N_mb * sizeof(float)));
     LLM_CUDA_CHECK(cudaMalloc(&d_olp, N_mb * sizeof(float)));
     LLM_CUDA_CHECK(cudaMalloc(&d_adv, N_mb * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_grad_scale, sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_tok, 0, N_mb * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_tgt, 0, N_mb * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_msk, 0, N_mb * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_olp, 0, N_mb * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_adv, 0, N_mb * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_grad_scale, 0, sizeof(float)));
     if (lc.enabled() && gc.kl_coef > 0.0f) {
         LLM_CUDA_CHECK(cudaMalloc(&d_ref_all, (size_t)B_ro * T_full * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_ref_mb, N_mb * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMemset(d_ref_mb, 0, N_mb * sizeof(float)));
     }
     LLM_CUDA_CHECK(cudaMalloc(&d_metrics, 3 * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemset(d_metrics, 0, 3 * sizeof(float)));
+
+    // Optional CUDA Graph capture for GRPO ref-logprob and GRPO forward+backward micro-steps!
+    cudaGraphExec_t grpo_ref_exec = nullptr;
+    cudaGraphExec_t grpo_fb_exec = nullptr;
+    if (tc.use_cudagraphs != 0) {
+        if (d_ref_all) {
+            m.bypass_lora = true;
+            model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_ref_mb, B_tr, T_full, inv_T, grpo_stream);
+            LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+            cudaGraph_t g = nullptr;
+            LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
+            model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_ref_mb, B_tr, T_full, inv_T, grpo_stream);
+            LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &g));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&grpo_ref_exec, g, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphDestroy(g));
+            m.bypass_lora = false;
+        }
+        m.zero_grads(grpo_stream);
+        model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, d_olp, d_ref_mb, d_adv, d_metrics,
+            B_tr, T_full, inv_T, gc.clip_eps, gc.kl_coef, 0.0f, d_grad_scale, grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+        cudaGraph_t g2 = nullptr;
+        LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
+        model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, d_olp, d_ref_mb, d_adv, d_metrics,
+            B_tr, T_full, inv_T, gc.clip_eps, gc.kl_coef, 0.0f, d_grad_scale, grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &g2));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&grpo_fb_exec, g2, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphDestroy(g2));
+        m.zero_grads(grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+    }
 
     int p_cursor = 0;
     double total_rollout_s = 0.0, total_train_s = 0.0;
@@ -492,10 +573,15 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
             m.bypass_lora = true;
             for (int mb = 0; mb < num_mb; mb++) {
                 size_t off = (size_t)mb * B_tr * T_full;
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_full_tgt + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_full_msk + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, 0));
-                model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_ref_all + off, B_tr, T_full, inv_T, 0);
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_full_tgt + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_full_msk + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                if (grpo_ref_exec) {
+                    LLM_CUDA_CHECK(cudaGraphLaunch(grpo_ref_exec, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_ref_all + off, d_ref_mb, N_mb * sizeof(float), cudaMemcpyDeviceToDevice, grpo_stream));
+                } else {
+                    model_compute_logprobs(m, d_tok, d_tgt, d_msk, d_ref_all + off, B_tr, T_full, inv_T, grpo_stream);
+                }
             }
             m.bypass_lora = false;
         }
@@ -506,26 +592,34 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         float cur_lr = LLMOptimizer::cosine_lr(step, tc.warmup_steps, tc.total_steps, tc.lr, tc.min_lr_ratio);
         float cur_mlr = LLMOptimizer::cosine_lr(step, tc.warmup_steps, tc.total_steps, tc.muon_lr, tc.min_lr_ratio);
         float grad_scale = total_valid_toks > 0.0 ? (float)(1.0 / total_valid_toks) : 0.0f;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_grad_scale, &grad_scale, sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
 
         for (int ep = 0; ep < gc.grpo_epochs; ep++) {
-            m.zero_grads(0);
-            LLM_CUDA_CHECK(cudaMemsetAsync(d_metrics, 0, 3 * sizeof(float), 0));
+            m.zero_grads(grpo_stream);
+            LLM_CUDA_CHECK(cudaMemsetAsync(d_metrics, 0, 3 * sizeof(float), grpo_stream));
             for (int mb = 0; mb < num_mb; mb++) {
                 size_t off = (size_t)mb * B_tr * T_full;
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_full_tgt + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_full_msk + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_olp, h_full_olp + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, 0));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_adv, h_full_adv + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, 0));
-                model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, d_olp,
-                    d_ref_all ? (d_ref_all + off) : nullptr, d_adv, d_metrics,
-                    B_tr, T_full, inv_T, gc.clip_eps, gc.kl_coef, grad_scale, 0);
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_full_tgt + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_full_msk + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_olp, h_full_olp + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_adv, h_full_adv + off, N_mb * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                if (grpo_fb_exec) {
+                    if (d_ref_all) {
+                        LLM_CUDA_CHECK(cudaMemcpyAsync(d_ref_mb, d_ref_all + off, N_mb * sizeof(float), cudaMemcpyDeviceToDevice, grpo_stream));
+                    }
+                    LLM_CUDA_CHECK(cudaGraphLaunch(grpo_fb_exec, grpo_stream));
+                } else {
+                    model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, d_olp,
+                        d_ref_all ? (d_ref_all + off) : nullptr, d_adv, d_metrics,
+                        B_tr, T_full, inv_T, gc.clip_eps, gc.kl_coef, grad_scale, nullptr, grpo_stream);
+                }
             }
             gnorm = opt.step(cur_lr, cur_mlr, tc.beta1, tc.beta2, tc.eps,
-                tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, 0);
-            LLM_CUDA_CHECK(cudaMemcpy(h_metrics, d_metrics, 3 * sizeof(float), cudaMemcpyDeviceToHost));
+                tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, grpo_stream);
+            LLM_CUDA_CHECK(cudaMemcpyAsync(h_metrics, d_metrics, 3 * sizeof(float), cudaMemcpyDeviceToHost, grpo_stream));
+            LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         }
-        LLM_CUDA_CHECK(cudaDeviceSynchronize());
         double t_tr = llm_wall_time() - t_tr0;
         total_train_s += t_tr;
         double dt = t_ro + t_tr;
@@ -550,12 +644,16 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         m.save_weights(out_path);
     }
 
+    if (grpo_ref_exec) cudaGraphExecDestroy(grpo_ref_exec);
+    if (grpo_fb_exec) cudaGraphExecDestroy(grpo_fb_exec);
+    cudaStreamDestroy(grpo_stream);
     free(h_prompts); free(h_comp); free(h_old_lp_comp);
     free(h_full_tok); free(h_full_tgt); free(h_full_msk);
     free(h_full_olp); free(h_full_adv); free(h_rewards);
     cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk);
-    cudaFree(d_olp); cudaFree(d_adv); cudaFree(d_metrics);
+    cudaFree(d_olp); cudaFree(d_adv); cudaFree(d_metrics); cudaFree(d_grad_scale);
     if (d_ref_all) cudaFree(d_ref_all);
+    if (d_ref_mb) cudaFree(d_ref_mb);
     opt.destroy();
     gen.free_all();
     m.free_all();

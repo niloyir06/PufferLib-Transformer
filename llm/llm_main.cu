@@ -88,27 +88,53 @@ static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LL
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
 
+    cudaStream_t bench_stream = nullptr;
+    LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&bench_stream, cudaStreamNonBlocking));
+    float* d_gscale = nullptr;
+    float h_gscale = 1.0f / (float)N;
+    LLM_CUDA_CHECK(cudaMalloc(&d_gscale, sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_gscale, &h_gscale, sizeof(float), cudaMemcpyHostToDevice));
+
     // Warmup
     for (int w = 0; w < 3; w++) {
-        m.zero_grads(0);
-        m.forward_backward(d_tok, d_tgt, d_msk, B, T, 1.0f / (float)N, true, 0);
-        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, 0);
+        m.zero_grads(bench_stream);
+        LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), bench_stream));
+        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_gscale, true, bench_stream);
+        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, bench_stream);
     }
-    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CUDA_CHECK(cudaStreamSynchronize(bench_stream));
+
+    cudaGraphExec_t bench_exec = nullptr;
+    if (tc.use_cudagraphs != 0) {
+        cudaGraph_t g = nullptr;
+        LLM_CUDA_CHECK(cudaStreamBeginCapture(bench_stream, cudaStreamCaptureModeRelaxed));
+        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_gscale, true, bench_stream);
+        LLM_CUDA_CHECK(cudaStreamEndCapture(bench_stream, &g));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&bench_exec, g, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphDestroy(g));
+    }
 
     int iters = tc.total_steps > 0 ? tc.total_steps : 10;
     double t0 = llm_wall_time();
     for (int it = 0; it < iters; it++) {
-        m.zero_grads(0);
-        m.forward_backward(d_tok, d_tgt, d_msk, B, T, 1.0f / (float)N, true, 0);
-        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, 0);
+        m.zero_grads(bench_stream);
+        LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), bench_stream));
+        if (bench_exec) {
+            LLM_CUDA_CHECK(cudaGraphLaunch(bench_exec, bench_stream));
+        } else {
+            m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_gscale, true, bench_stream);
+        }
+        opt.step(tc.lr, tc.muon_lr, tc.beta1, tc.beta2, tc.eps, tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, bench_stream);
     }
-    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CUDA_CHECK(cudaStreamSynchronize(bench_stream));
     double dt = (llm_wall_time() - t0) / iters;
-    printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
-        be.name, lc.enabled() ? "LoRA" : "Full", lc.rank, tc.grad_checkpoint,
+    printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d | cg=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
+        be.name, lc.enabled() ? "LoRA" : "Full", lc.rank, tc.grad_checkpoint, tc.use_cudagraphs,
         B, T, (double)trainable / 1e6, used_gb, dt * 1000.0, (double)N / dt);
 
+    if (bench_exec) cudaGraphExecDestroy(bench_exec);
+    cudaStreamDestroy(bench_stream);
+    cudaFree(d_gscale);
     free(h_tok); free(h_tgt); free(h_msk);
     cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk);
     opt.destroy();
@@ -170,6 +196,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--wd=", &v)) tc.weight_decay = (float)atof(v);
         else if (match_arg(argv[i], "--max-grad-norm=", &v)) tc.max_grad_norm = (float)atof(v);
         else if (match_arg(argv[i], "--grad-ckpt=", &v)) tc.grad_checkpoint = atoi(v);
+        else if (match_arg(argv[i], "--cudagraphs=", &v)) tc.use_cudagraphs = atoi(v);
         else if (match_arg(argv[i], "--lora-rank=", &v)) lc.rank = atoi(v);
         else if (match_arg(argv[i], "--lora-alpha=", &v)) lc.alpha = (float)atof(v);
         else if (match_arg(argv[i], "--muon=", &v)) tc.use_muon = atoi(v);

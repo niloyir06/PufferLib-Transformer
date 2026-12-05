@@ -34,12 +34,14 @@ struct LLMLayerGrads {
 };
 
 struct LLMLoRALayer {
-    llm_t *Aq, *Bq;     // (r, H), (q_dim, r)
-    llm_t *Ak, *Bk;     // (r, H), (kv_dim, r)
-    llm_t *Av, *Bv;     // (r, H), (kv_dim, r)
+    llm_t *Aqkv;        // (3*r, H) fused if target_q && target_k && target_v, else nullptr
+    llm_t *Aq, *Bq;     // (r, H), (q_dim, r)   (Aq aliases Aqkv+0 when fused)
+    llm_t *Ak, *Bk;     // (r, H), (kv_dim, r)  (Ak aliases Aqkv+r*H when fused)
+    llm_t *Av, *Bv;     // (r, H), (kv_dim, r)  (Av aliases Aqkv+2*r*H when fused)
     llm_t *Ao, *Bo;     // (r, q_dim), (H, r)
-    llm_t *Ag, *Bg;     // (r, H), (F, r)
-    llm_t *Au, *Bu;     // (r, H), (F, r)
+    llm_t *Agu;         // (2*r, H) fused if target_gate && target_up, else nullptr
+    llm_t *Ag, *Bg;     // (r, H), (F, r)       (Ag aliases Agu+0 when fused)
+    llm_t *Au, *Bu;     // (r, H), (F, r)       (Au aliases Agu+r*H when fused)
     llm_t *Ad, *Bd;     // (r, F), (H, r)
 };
 
@@ -60,6 +62,11 @@ struct LLMLayerActs {
     float* inv_rms2;    // (N,)
     llm_t* ffn_pre;     // (N, 2*F)
     llm_t* ffn_act;     // (N, F)
+    // Cached LoRA intermediate activations X @ A^T (eliminates 100% of LoRA backward recompute!)
+    llm_t* lora_h_qkv;  // (N, 3*r)
+    llm_t* lora_h_o;    // (N, r)
+    llm_t* lora_h_gu;   // (N, 2*r)
+    llm_t* lora_h_d;    // (N, r)
 };
 
 struct LLMModel {
@@ -87,8 +94,8 @@ struct LLMModel {
     LLMAllocator lora_grad_alloc;
     LLMLoRALayer* lora = nullptr;
     LLMLoRALayer* lora_grads = nullptr;
-    llm_t* lora_tmp = nullptr;    // (N, r)
-    llm_t* lora_dtmp = nullptr;   // (N, r)
+    llm_t* lora_tmp = nullptr;    // (N, 3*r)
+    llm_t* lora_dtmp = nullptr;   // (N, 7*r): non-overlapping slots [d:r | gu:2r | o:r | qkv:3r] for dw_stream overlap!
 
     // Training Activations & Scratch
     LLMAllocator act_alloc;
@@ -176,6 +183,8 @@ struct LLMModel {
         if (!lora_cfg.enabled()) return;
         int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
         int q_dim = cfg.q_dim(), kv_dim = cfg.kv_dim(), r = lora_cfg.rank;
+        bool fused_qkv = (lc.target_q && lc.target_k && lc.target_v);
+        bool fused_gu = (lc.target_gate && lc.target_up);
         lora = (LLMLoRALayer*)calloc(L, sizeof(LLMLoRALayer));
         lora_grads = (LLMLoRALayer*)calloc(L, sizeof(LLMLoRALayer));
         for (int l = 0; l < L; l++) {
@@ -186,16 +195,53 @@ struct LLMModel {
                 lora_grad_alloc.reg(dA, (size_t)r * In);
                 lora_grad_alloc.reg(dB, (size_t)Out * r);
             };
-            reg_pair(lc.target_q, &lora[l].Aq, &lora[l].Bq, &lora_grads[l].Aq, &lora_grads[l].Bq, q_dim, H);
-            reg_pair(lc.target_k, &lora[l].Ak, &lora[l].Bk, &lora_grads[l].Ak, &lora_grads[l].Bk, kv_dim, H);
-            reg_pair(lc.target_v, &lora[l].Av, &lora[l].Bv, &lora_grads[l].Av, &lora_grads[l].Bv, kv_dim, H);
+            if (fused_qkv) {
+                lora_param_alloc.reg(&lora[l].Aqkv, (size_t)3 * r * H);
+                lora_grad_alloc.reg(&lora_grads[l].Aqkv, (size_t)3 * r * H);
+                lora_param_alloc.reg(&lora[l].Bq, (size_t)q_dim * r);
+                lora_param_alloc.reg(&lora[l].Bk, (size_t)kv_dim * r);
+                lora_param_alloc.reg(&lora[l].Bv, (size_t)kv_dim * r);
+                lora_grad_alloc.reg(&lora_grads[l].Bq, (size_t)q_dim * r);
+                lora_grad_alloc.reg(&lora_grads[l].Bk, (size_t)kv_dim * r);
+                lora_grad_alloc.reg(&lora_grads[l].Bv, (size_t)kv_dim * r);
+            } else {
+                reg_pair(lc.target_q, &lora[l].Aq, &lora[l].Bq, &lora_grads[l].Aq, &lora_grads[l].Bq, q_dim, H);
+                reg_pair(lc.target_k, &lora[l].Ak, &lora[l].Bk, &lora_grads[l].Ak, &lora_grads[l].Bk, kv_dim, H);
+                reg_pair(lc.target_v, &lora[l].Av, &lora[l].Bv, &lora_grads[l].Av, &lora_grads[l].Bv, kv_dim, H);
+            }
             reg_pair(lc.target_o, &lora[l].Ao, &lora[l].Bo, &lora_grads[l].Ao, &lora_grads[l].Bo, H, q_dim);
-            reg_pair(lc.target_gate, &lora[l].Ag, &lora[l].Bg, &lora_grads[l].Ag, &lora_grads[l].Bg, F, H);
-            reg_pair(lc.target_up, &lora[l].Au, &lora[l].Bu, &lora_grads[l].Au, &lora_grads[l].Bu, F, H);
+            if (fused_gu) {
+                lora_param_alloc.reg(&lora[l].Agu, (size_t)2 * r * H);
+                lora_grad_alloc.reg(&lora_grads[l].Agu, (size_t)2 * r * H);
+                lora_param_alloc.reg(&lora[l].Bg, (size_t)F * r);
+                lora_param_alloc.reg(&lora[l].Bu, (size_t)F * r);
+                lora_grad_alloc.reg(&lora_grads[l].Bg, (size_t)F * r);
+                lora_grad_alloc.reg(&lora_grads[l].Bu, (size_t)F * r);
+            } else {
+                reg_pair(lc.target_gate, &lora[l].Ag, &lora[l].Bg, &lora_grads[l].Ag, &lora_grads[l].Bg, F, H);
+                reg_pair(lc.target_up, &lora[l].Au, &lora[l].Bu, &lora_grads[l].Au, &lora_grads[l].Bu, F, H);
+            }
             reg_pair(lc.target_down, &lora[l].Ad, &lora[l].Bd, &lora_grads[l].Ad, &lora_grads[l].Bd, H, F);
         }
         lora_param_alloc.allocate(true); // B initialized to exact zero!
         lora_grad_alloc.allocate(true);
+
+        for (int l = 0; l < L; l++) {
+            if (fused_qkv) {
+                lora[l].Aq = lora[l].Aqkv;
+                lora[l].Ak = lora[l].Aqkv + (size_t)r * H;
+                lora[l].Av = lora[l].Aqkv + (size_t)2 * r * H;
+                lora_grads[l].Aq = lora_grads[l].Aqkv;
+                lora_grads[l].Ak = lora_grads[l].Aqkv + (size_t)r * H;
+                lora_grads[l].Av = lora_grads[l].Aqkv + (size_t)2 * r * H;
+            }
+            if (fused_gu) {
+                lora[l].Ag = lora[l].Agu;
+                lora[l].Au = lora[l].Agu + (size_t)r * H;
+                lora_grads[l].Ag = lora_grads[l].Agu;
+                lora_grads[l].Au = lora_grads[l].Agu + (size_t)r * H;
+            }
+        }
 
         uint64_t rng = seed ^ 0xA5A5A5A512345678ULL;
         for (int l = 0; l < L; l++) {
@@ -274,6 +320,13 @@ struct LLMModel {
             act_alloc.reg(&acts[s].inv_rms2, N);
             act_alloc.reg(&acts[s].ffn_pre, N * 2 * F);
             act_alloc.reg(&acts[s].ffn_act, N * F);
+            if (lora_cfg.enabled()) {
+                int r = lora_cfg.rank;
+                act_alloc.reg(&acts[s].lora_h_qkv, N * 3 * r);
+                act_alloc.reg(&acts[s].lora_h_o,   N * r);
+                act_alloc.reg(&acts[s].lora_h_gu,  N * 2 * r);
+                act_alloc.reg(&acts[s].lora_h_d,   N * r);
+            }
         }
 
         if (use_flash_path) {
@@ -296,8 +349,8 @@ struct LLMModel {
         act_alloc.reg(&logits_chunk, (size_t)ce_chunk * V);
         act_alloc.reg(&loss_accum, 1);
         if (lora_cfg.enabled()) {
-            act_alloc.reg(&lora_tmp, N * lora_cfg.rank);
-            act_alloc.reg(&lora_dtmp, N * lora_cfg.rank);
+            act_alloc.reg(&lora_tmp, N * 3 * lora_cfg.rank);
+            act_alloc.reg(&lora_dtmp, N * 7 * lora_cfg.rank);
         }
         act_alloc.allocate(true);
     }
@@ -474,31 +527,134 @@ struct LLMModel {
         fclose(fp);
     }
 
-    void lora_fwd(const llm_t* X, const llm_t* A, const llm_t* B, llm_t* Y,
+    // Cached-activation LoRA forward & backward (eliminates 100% of LoRA backward recompute,
+    // and fuses Q/K/V and Gate/Up A-projections into wider 3r / 2r GEMMs -> 33 vs 49 GEMMs/layer!)
+    void lora_single_fwd(const llm_t* X, const llm_t* A, const llm_t* B, llm_t* H_cache, llm_t* Y,
             int M, int Out, int In, int ld_Y, int col_off, cudaStream_t stream) {
         if (!A || !B || bypass_lora) return;
         int r = lora_cfg.rank;
         float sc = lora_cfg.scale();
-        be->gemm_ex(false, true, M, r, In, X, In, A, In, lora_tmp, r, stream, 1.0f, 0.0f);
-        be->gemm_ex(false, true, M, Out, r, lora_tmp, r, B, r, Y + col_off, ld_Y, stream, sc, 1.0f);
+        llm_t* hbuf = H_cache ? H_cache : lora_tmp;
+        be->gemm_ex(false, true, M, r, In, X, In, A, In, hbuf, r, stream, 1.0f, 0.0f);
+        be->gemm_ex(false, true, M, Out, r, hbuf, r, B, r, Y + col_off, ld_Y, stream, sc, 1.0f);
     }
 
-    void lora_bwd(const llm_t* dY, const llm_t* X, const llm_t* A, const llm_t* B,
-            llm_t* dA, llm_t* dB, llm_t* dX,
-            int M, int Out, int In, int ld_dY, int col_off, cudaStream_t stream) {
+    void lora_single_bwd(const llm_t* dY, const llm_t* X, const llm_t* H_cache,
+            const llm_t* A, const llm_t* B, llm_t* dA, llm_t* dB, llm_t* dX, llm_t* dtmp,
+            int M, int Out, int In, int ld_dY, int col_off, bool need_dx, cudaStream_t stream) {
         if (!A || !B || bypass_lora) return;
         int r = lora_cfg.rank;
         float sc = lora_cfg.scale();
-        // Recompute tmp = X @ A^T (tiny GEMM)
-        be->gemm_ex(false, true, M, r, In, X, In, A, In, lora_tmp, r, stream, 1.0f, 0.0f);
-        // dB += sc * dY_slice^T @ tmp
-        be->gemm_ex(true, false, Out, r, M, dY + col_off, ld_dY, lora_tmp, r, dB, r, stream, sc, 1.0f);
-        // d_tmp = sc * dY_slice @ B
-        be->gemm_ex(false, false, M, r, Out, dY + col_off, ld_dY, B, r, lora_dtmp, r, stream, sc, 0.0f);
-        // dA += d_tmp^T @ X
-        be->gemm_ex(true, false, r, In, M, lora_dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
-        // dX += d_tmp @ A
-        be->gemm_ex(false, false, M, In, r, lora_dtmp, r, A, In, dX, In, stream, 1.0f, 1.0f);
+        const llm_t* hbuf = H_cache;
+        if (!hbuf) {
+            be->gemm_ex(false, true, M, r, In, X, In, A, In, lora_tmp, r, stream, 1.0f, 0.0f);
+            hbuf = lora_tmp;
+        }
+        // dB runs concurrently on dw_stream while main stream computes dH & dX!
+        be->dw_fork(stream);
+        be->gemm_ex_dw(true, false, Out, r, M, dY + col_off, ld_dY, hbuf, r, dB, r, stream, sc, 1.0f);
+        be->gemm_ex(false, false, M, r, Out, dY + col_off, ld_dY, B, r, dtmp, r, stream, sc, 0.0f);
+        be->dw_fork(stream);
+        be->gemm_ex_dw(true, false, r, In, M, dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
+        if (need_dx) {
+            be->gemm_ex(false, false, M, In, r, dtmp, r, A, In, dX, In, stream, 1.0f, 1.0f);
+        }
+    }
+
+    void lora_qkv_fwd(const llm_t* X, const LLMLoRALayer& lo, llm_t* H_qkv, llm_t* Y_qkv,
+            int M, int H, int q_dim, int kv_dim, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int qkv_dim = q_dim + 2 * kv_dim;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.Aqkv) {
+            llm_t* hbuf = H_qkv ? H_qkv : lora_tmp;
+            be->gemm_ex(false, true, M, 3 * r, H, X, H, lo.Aqkv, H, hbuf, 3 * r, stream, 1.0f, 0.0f);
+            be->gemm_ex(false, true, M, q_dim,  r, hbuf + 0,     3 * r, lo.Bq, r, Y_qkv + 0,              qkv_dim, stream, sc, 1.0f);
+            be->gemm_ex(false, true, M, kv_dim, r, hbuf + r,     3 * r, lo.Bk, r, Y_qkv + q_dim,          qkv_dim, stream, sc, 1.0f);
+            be->gemm_ex(false, true, M, kv_dim, r, hbuf + 2 * r, 3 * r, lo.Bv, r, Y_qkv + q_dim + kv_dim, qkv_dim, stream, sc, 1.0f);
+        } else {
+            lora_single_fwd(X, lo.Aq, lo.Bq, H_qkv ? H_qkv : nullptr, Y_qkv, M, q_dim,  H, qkv_dim, 0,              stream);
+            lora_single_fwd(X, lo.Ak, lo.Bk, nullptr,                 Y_qkv, M, kv_dim, H, qkv_dim, q_dim,          stream);
+            lora_single_fwd(X, lo.Av, lo.Bv, nullptr,                 Y_qkv, M, kv_dim, H, qkv_dim, q_dim + kv_dim, stream);
+        }
+    }
+
+    void lora_qkv_bwd(const llm_t* dY_qkv, const llm_t* X, const llm_t* H_qkv,
+            const LLMLoRALayer& lo, LLMLoRALayer& dlo, llm_t* dX, llm_t* dtmp,
+            int M, int H, int q_dim, int kv_dim, bool need_dx, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int qkv_dim = q_dim + 2 * kv_dim;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.Aqkv) {
+            const llm_t* hbuf = H_qkv;
+            if (!hbuf) {
+                be->gemm_ex(false, true, M, 3 * r, H, X, H, lo.Aqkv, H, lora_tmp, 3 * r, stream, 1.0f, 0.0f);
+                hbuf = lora_tmp;
+            }
+            // dBq, dBk, dBv run concurrently on dw_stream!
+            be->dw_fork(stream);
+            be->gemm_ex_dw(true, false, q_dim,  r, M, dY_qkv + 0,              qkv_dim, hbuf + 0,     3 * r, dlo.Bq, r, stream, sc, 1.0f);
+            be->gemm_ex_dw(true, false, kv_dim, r, M, dY_qkv + q_dim,          qkv_dim, hbuf + r,     3 * r, dlo.Bk, r, stream, sc, 1.0f);
+            be->gemm_ex_dw(true, false, kv_dim, r, M, dY_qkv + q_dim + kv_dim, qkv_dim, hbuf + 2 * r, 3 * r, dlo.Bv, r, stream, sc, 1.0f);
+            // dH_qkv (M, 3*r) packed directly into dedicated dtmp slice
+            be->gemm_ex(false, false, M, r, q_dim,  dY_qkv + 0,              qkv_dim, lo.Bq, r, dtmp + 0,     3 * r, stream, sc, 0.0f);
+            be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim,          qkv_dim, lo.Bk, r, dtmp + r,     3 * r, stream, sc, 0.0f);
+            be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim + kv_dim, qkv_dim, lo.Bv, r, dtmp + 2 * r, 3 * r, stream, sc, 0.0f);
+            // Fused dAqkv on dw_stream concurrent with fused dX on main stream!
+            be->dw_fork(stream);
+            be->gemm_ex_dw(true,  false, 3 * r, H, M, dtmp, 3 * r, X,       H, dlo.Aqkv, H, stream, 1.0f, 1.0f);
+            if (need_dx) {
+                be->gemm_ex(false, false, M, H, 3 * r, dtmp, 3 * r, lo.Aqkv, H, dX, H, stream, 1.0f, 1.0f);
+            }
+        } else {
+            lora_single_bwd(dY_qkv, X, nullptr, lo.Aq, lo.Bq, dlo.Aq, dlo.Bq, dX, dtmp,         M, q_dim,  H, qkv_dim, 0,              need_dx, stream);
+            lora_single_bwd(dY_qkv, X, nullptr, lo.Ak, lo.Bk, dlo.Ak, dlo.Bk, dX, dtmp + M * r, M, kv_dim, H, qkv_dim, q_dim,          need_dx, stream);
+            lora_single_bwd(dY_qkv, X, nullptr, lo.Av, lo.Bv, dlo.Av, dlo.Bv, dX, dtmp + 2*M*r, M, kv_dim, H, qkv_dim, q_dim + kv_dim, need_dx, stream);
+        }
+    }
+
+    void lora_gu_fwd(const llm_t* X, const LLMLoRALayer& lo, llm_t* H_gu, llm_t* Y_gu,
+            int M, int H, int F, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.Agu) {
+            llm_t* hbuf = H_gu ? H_gu : lora_tmp;
+            be->gemm_ex(false, true, M, 2 * r, H, X, H, lo.Agu, H, hbuf, 2 * r, stream, 1.0f, 0.0f);
+            be->gemm_ex(false, true, M, F, r, hbuf + 0, 2 * r, lo.Bg, r, Y_gu + 0, 2 * F, stream, sc, 1.0f);
+            be->gemm_ex(false, true, M, F, r, hbuf + r, 2 * r, lo.Bu, r, Y_gu + F, 2 * F, stream, sc, 1.0f);
+        } else {
+            lora_single_fwd(X, lo.Ag, lo.Bg, nullptr, Y_gu, M, F, H, 2 * F, 0, stream);
+            lora_single_fwd(X, lo.Au, lo.Bu, nullptr, Y_gu, M, F, H, 2 * F, F, stream);
+        }
+    }
+
+    void lora_gu_bwd(const llm_t* dY_gu, const llm_t* X, const llm_t* H_gu,
+            const LLMLoRALayer& lo, LLMLoRALayer& dlo, llm_t* dX, llm_t* dtmp,
+            int M, int H, int F, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.Agu) {
+            const llm_t* hbuf = H_gu;
+            if (!hbuf) {
+                be->gemm_ex(false, true, M, 2 * r, H, X, H, lo.Agu, H, lora_tmp, 2 * r, stream, 1.0f, 0.0f);
+                hbuf = lora_tmp;
+            }
+            be->dw_fork(stream);
+            be->gemm_ex_dw(true, false, F, r, M, dY_gu + 0, 2 * F, hbuf + 0, 2 * r, dlo.Bg, r, stream, sc, 1.0f);
+            be->gemm_ex_dw(true, false, F, r, M, dY_gu + F, 2 * F, hbuf + r, 2 * r, dlo.Bu, r, stream, sc, 1.0f);
+            be->gemm_ex(false, false, M, r, F, dY_gu + 0, 2 * F, lo.Bg, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
+            be->gemm_ex(false, false, M, r, F, dY_gu + F, 2 * F, lo.Bu, r, dtmp + r, 2 * r, stream, sc, 0.0f);
+            be->dw_fork(stream);
+            be->gemm_ex_dw(true,  false, 2 * r, H, M, dtmp, 2 * r, X,      H, dlo.Agu, H, stream, 1.0f, 1.0f);
+            be->gemm_ex(false, false, M,     H, 2 * r, dtmp, 2 * r, lo.Agu, H, dX,  H, stream, 1.0f, 1.0f);
+        } else {
+            lora_single_bwd(dY_gu, X, nullptr, lo.Ag, lo.Bg, dlo.Ag, dlo.Bg, dX, dtmp,         M, F, H, 2 * F, 0, true, stream);
+            lora_single_bwd(dY_gu, X, nullptr, lo.Au, lo.Bu, dlo.Au, dlo.Bu, dX, dtmp + M * r, M, F, H, 2 * F, F, true, stream);
+        }
     }
 
     // Forward a single Transformer layer l, populating act slot `a` and writing output to `x_out`.
@@ -515,12 +671,10 @@ struct LLMModel {
         // 1. Pre-Attention RMSNorm
         launch_llm_rmsnorm_fwd(a.u1, a.inv_rms1, x_cur, w.norm1, N, H, cfg.rms_norm_eps, stream);
 
-        // 2. QKV linear (+ optional LoRA on q/k/v) + fused bias + optional QK-Norm + split-half RoPE
+        // 2. QKV linear (+ optional fused LoRA on q/k/v) + fused bias + optional QK-Norm + split-half RoPE
         be->linear_fwd(a.u1, w.w_qkv, a.qkv, N, qkv_dim, H, stream);
         if (do_lora) {
-            lora_fwd(a.u1, lora[l].Aq, lora[l].Bq, a.qkv, N, q_dim, H, qkv_dim, 0, stream);
-            lora_fwd(a.u1, lora[l].Ak, lora[l].Bk, a.qkv, N, kv_dim, H, qkv_dim, q_dim, stream);
-            lora_fwd(a.u1, lora[l].Av, lora[l].Bv, a.qkv, N, kv_dim, H, qkv_dim, q_dim + kv_dim, stream);
+            lora_qkv_fwd(a.u1, lora[l], a.lora_h_qkv, a.qkv, N, H, q_dim, kv_dim, stream);
         }
         int warps_per_blk = 8;
         llm_qkv_prep_fwd_kernel<<<(B * nh * T + warps_per_blk - 1) / warps_per_blk, warps_per_blk * 32, 0, stream>>>(
@@ -563,87 +717,46 @@ struct LLMModel {
         // 4. Output projection (+ optional LoRA o) + fused residual add & Pre-FFN RMSNorm
         be->linear_fwd(a.o_flat, w.w_o, tmp_h, N, H, q_dim, stream);
         if (do_lora) {
-            lora_fwd(a.o_flat, lora[l].Ao, lora[l].Bo, tmp_h, N, H, q_dim, H, 0, stream);
+            lora_single_fwd(a.o_flat, lora[l].Ao, lora[l].Bo, a.lora_h_o, tmp_h, N, H, q_dim, H, 0, stream);
         }
         launch_llm_add_rmsnorm_fwd(a.x_mid, a.u2, a.inv_rms2, x_cur, tmp_h, w.norm2, N, H, cfg.rms_norm_eps, stream);
 
-        // 5. SwiGLU FFN (+ optional LoRA gate/up/down) + residual add
+        // 5. SwiGLU FFN (+ optional fused LoRA gate/up/down) + residual add
         be->linear_fwd(a.u2, w.w_gate_up, a.ffn_pre, N, 2 * F, H, stream);
         if (do_lora) {
-            lora_fwd(a.u2, lora[l].Ag, lora[l].Bg, a.ffn_pre, N, F, H, 2 * F, 0, stream);
-            lora_fwd(a.u2, lora[l].Au, lora[l].Bu, a.ffn_pre, N, F, H, 2 * F, F, stream);
+            lora_gu_fwd(a.u2, lora[l], a.lora_h_gu, a.ffn_pre, N, H, F, stream);
         }
-        llm_swiglu_fwd_kernel<<<llm_grid((long)N * F), LLM_BLOCK_SIZE, 0, stream>>>(
+        llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(
             a.ffn_act, a.ffn_pre, N, F);
         be->linear_fwd(a.ffn_act, w.w_down, tmp_h, N, H, F, stream);
         if (do_lora) {
-            lora_fwd(a.ffn_act, lora[l].Ad, lora[l].Bd, tmp_h, N, H, F, H, 0, stream);
+            lora_single_fwd(a.ffn_act, lora[l].Ad, lora[l].Bd, a.lora_h_d, tmp_h, N, H, F, H, 0, stream);
         }
-        llm_add_tensors_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
+        llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
             x_out, a.x_mid, tmp_h, (long)N * H);
     }
 
-    // Full forward + chunked fused Cross-Entropy (+ optional full backward in one clean pass).
-    // Returns total unnormalized loss sum over valid tokens (divide by valid_tokens on host).
-    float forward_backward(const int* tokens_d, const int* targets_d, const float* loss_mask_d,
-            int B, int T, float grad_scale, bool do_bwd, cudaStream_t stream) {
-        assert(B <= max_B && T <= max_T);
+    // Shared reverse pass from tmp_h (= d_h_final) through Final RMSNorm, L layers, and Embeddings.
+    // Reused identically by SFT (eager & CUDA-Graph-captured) and GRPO!
+    void layers_backward(const int* tokens_d, int B, int T, cudaStream_t stream) {
         int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
         int nh = cfg.num_heads, nkv = cfg.num_kv_heads, d = cfg.head_dim;
-        int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
+        int q_dim = cfg.q_dim(), kv_dim = cfg.kv_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
         int group = cfg.group_size();
         int N = B * T;
         float scale = 1.0f / sqrtf((float)d);
 
-        // 1. Embedding lookup -> x_in[0]
-        llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
-            x_in[0], embed, tokens_d, N, H);
-
-        // 2. L Transformer layers
-        for (int l = 0; l < L; l++) {
-            int slot = grad_checkpoint ? 0 : l;
-            layer_forward(l, x_in[l], x_in[l + 1], acts[slot], B, T, stream);
-        }
-
-        // 3. Final RMSNorm -> h_final
-        launch_llm_rmsnorm_fwd(h_final, inv_rms_final, x_in[L], final_norm, N, H, cfg.rms_norm_eps, stream);
-
-        // 4. Chunked LM-Head + Cross-Entropy (+ backward into grad_buf[0] and d_lm_head)
-        LLM_CUDA_CHECK(cudaMemsetAsync(loss_accum, 0, sizeof(float), stream));
-        for (int c = 0; c < N; c += ce_chunk) {
-            int cn = (c + ce_chunk <= N) ? ce_chunk : (N - c);
-            be->linear_fwd(h_final + (long)c * H, lm_head, logits_chunk, cn, V, H, stream);
-            llm_ce_chunk_kernel<<<cn, 256, 0, stream>>>(
-                logits_chunk, targets_d + c, loss_mask_d ? (loss_mask_d + c) : nullptr,
-                loss_accum, cn, V, grad_scale, do_bwd);
-            if (do_bwd) {
-                // d_h_final[c:c+cn] = d_logits @ lm_head
-                be->linear_bwd_dx(logits_chunk, lm_head, tmp_h + (long)c * H, cn, V, H, stream);
-                // d_lm_head += d_logits^T @ h_final[c:c+cn]
-                // When tied, d_lm_head acts as per-microstep scratch folded into d_embed_f32 below.
-                if (d_lm_head) {
-                    float beta_lm = (cfg.tie_word_embeddings && c == 0) ? 0.0f : 1.0f;
-                    be->linear_bwd_dw(logits_chunk, h_final + (long)c * H, d_lm_head, cn, V, H, stream, 1.0f, beta_lm);
-                }
-            }
-        }
-
-        float loss_sum = 0.0f;
-        LLM_CUDA_CHECK(cudaMemcpyAsync(&loss_sum, loss_accum, sizeof(float), cudaMemcpyDeviceToHost, stream));
-
-        if (!do_bwd) {
-            LLM_CUDA_CHECK(cudaStreamSynchronize(stream));
-            return loss_sum;
-        }
-
-        // 5. Final RMSNorm backward: tmp_h -> grad_buf[0]
+        // Final RMSNorm backward: tmp_h -> grad_buf[0]
         launch_llm_rmsnorm_bwd(grad_buf[0], d_final_norm_f32, tmp_h, x_in[L], final_norm,
             inv_rms_final, nullptr, N, H, stream);
 
-        // 6. Reverse pass through L layers (recomputing activations on-the-fly if grad_checkpoint)
-        int kv_dim = cfg.kv_dim();
         bool do_full = (grads != nullptr);
         bool do_lora = lora_cfg.enabled() && !bypass_lora;
+        int r = lora_cfg.rank;
+        llm_t* dtmp_d   = lora_dtmp;
+        llm_t* dtmp_gu  = lora_dtmp ? (lora_dtmp + (size_t)N * r) : nullptr;
+        llm_t* dtmp_o   = lora_dtmp ? (lora_dtmp + (size_t)N * 3 * r) : nullptr;
+        llm_t* dtmp_qkv = lora_dtmp ? (lora_dtmp + (size_t)N * 4 * r) : nullptr;
         int ping = 0;
         for (int l = L - 1; l >= 0; l--) {
             int slot = grad_checkpoint ? 0 : l;
@@ -659,15 +772,17 @@ struct LLMModel {
             // FFN backward
             if (do_full) be->linear_bwd_dw_async(g_cur, a.ffn_act, grads[l].w_down, N, H, F, stream, 1.0f, 1.0f);
             be->linear_bwd_dx(g_cur, w.w_down, d_ffn_act, N, H, F, stream);
-            if (do_lora) lora_bwd(g_cur, a.ffn_act, lora[l].Ad, lora[l].Bd, lora_grads[l].Ad, lora_grads[l].Bd, d_ffn_act, N, H, F, H, 0, stream);
+            if (do_lora) {
+                lora_single_bwd(g_cur, a.ffn_act, a.lora_h_d, lora[l].Ad, lora[l].Bd,
+                    lora_grads[l].Ad, lora_grads[l].Bd, d_ffn_act, dtmp_d, N, H, F, H, 0, true, stream);
+            }
 
-            llm_swiglu_bwd_kernel<<<llm_grid((long)N * F), LLM_BLOCK_SIZE, 0, stream>>>(
+            llm_swiglu_bwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_ffn_pre, d_ffn_act, a.ffn_pre, N, F);
             if (do_full) be->linear_bwd_dw_async(d_ffn_pre, a.u2, grads[l].w_gate_up, N, 2 * F, H, stream, 1.0f, 1.0f);
             be->linear_bwd_dx(d_ffn_pre, w.w_gate_up, tmp_h, N, 2 * F, H, stream);
             if (do_lora) {
-                lora_bwd(d_ffn_pre, a.u2, lora[l].Ag, lora[l].Bg, lora_grads[l].Ag, lora_grads[l].Bg, tmp_h, N, F, H, 2 * F, 0, stream);
-                lora_bwd(d_ffn_pre, a.u2, lora[l].Au, lora[l].Bu, lora_grads[l].Au, lora_grads[l].Bu, tmp_h, N, F, H, 2 * F, F, stream);
+                lora_gu_bwd(d_ffn_pre, a.u2, a.lora_h_gu, lora[l], lora_grads[l], tmp_h, dtmp_gu, N, H, F, stream);
             }
             launch_llm_rmsnorm_bwd(d_x_mid, do_full ? grads[l].norm2_f32 : nullptr,
                 tmp_h, a.x_mid, w.norm2, a.inv_rms2, g_cur, N, H, stream);
@@ -675,7 +790,10 @@ struct LLMModel {
             // Attention backward
             if (do_full) be->linear_bwd_dw_async(d_x_mid, a.o_flat, grads[l].w_o, N, H, q_dim, stream, 1.0f, 1.0f);
             be->linear_bwd_dx(d_x_mid, w.w_o, tmp_qdim, N, H, q_dim, stream);
-            if (do_lora) lora_bwd(d_x_mid, a.o_flat, lora[l].Ao, lora[l].Bo, lora_grads[l].Ao, lora_grads[l].Bo, tmp_qdim, N, H, q_dim, H, 0, stream);
+            if (do_lora) {
+                lora_single_bwd(d_x_mid, a.o_flat, a.lora_h_o, lora[l].Ao, lora[l].Bo,
+                    lora_grads[l].Ao, lora_grads[l].Bo, tmp_qdim, dtmp_o, N, H, q_dim, H, 0, true, stream);
+            }
 #if !defined(LLM_PRECISION_FLOAT)
             if (use_flash_path) {
                 launch_llm_flash_bwd(dQ, dK, dV, bwd_D, a.Q, a.K, a.V, a.o_flat, tmp_qdim, a.lse,
@@ -727,20 +845,23 @@ struct LLMModel {
                 llm_bias_bwd_kernel<<<(qkv_dim + 7) / 8, 256, 0, stream>>>(grads[l].b_qkv_f32, d_qkv, N, qkv_dim);
             }
             if (do_full) be->linear_bwd_dw_async(d_qkv, a.u1, grads[l].w_qkv, N, qkv_dim, H, stream, 1.0f, 1.0f);
-            be->linear_bwd_dx(d_qkv, w.w_qkv, tmp_h, N, qkv_dim, H, stream);
-            if (do_lora) {
-                lora_bwd(d_qkv, a.u1, lora[l].Aq, lora[l].Bq, lora_grads[l].Aq, lora_grads[l].Bq, tmp_h, N, q_dim, H, qkv_dim, 0, stream);
-                lora_bwd(d_qkv, a.u1, lora[l].Ak, lora[l].Bk, lora_grads[l].Ak, lora_grads[l].Bk, tmp_h, N, kv_dim, H, qkv_dim, q_dim, stream);
-                lora_bwd(d_qkv, a.u1, lora[l].Av, lora[l].Bv, lora_grads[l].Av, lora_grads[l].Bv, tmp_h, N, kv_dim, H, qkv_dim, q_dim + kv_dim, stream);
+            bool need_dx_in = (l > 0 || d_embed_f32 != nullptr);
+            if (need_dx_in) {
+                be->linear_bwd_dx(d_qkv, w.w_qkv, tmp_h, N, qkv_dim, H, stream);
             }
-            launch_llm_rmsnorm_bwd(g_nxt, do_full ? grads[l].norm1_f32 : nullptr,
-                tmp_h, x_in[l], w.norm1, a.inv_rms1, d_x_mid, N, H, stream);
+            if (do_lora) {
+                lora_qkv_bwd(d_qkv, a.u1, a.lora_h_qkv, lora[l], lora_grads[l], tmp_h, dtmp_qkv, N, H, q_dim, kv_dim, need_dx_in, stream);
+            }
+            if (need_dx_in) {
+                launch_llm_rmsnorm_bwd(g_nxt, do_full ? grads[l].norm1_f32 : nullptr,
+                    tmp_h, x_in[l], w.norm1, a.inv_rms1, d_x_mid, N, H, stream);
+            }
 
-            if (do_full) be->dw_join(stream);
+            if (do_full || do_lora) be->dw_join(stream);
             ping = 1 - ping;
         }
 
-        // 7. Embedding backward into d_embed_f32 (+ fold d_lm_head if tied!)
+        // Embedding backward into d_embed_f32 (+ fold d_lm_head if tied!)
         if (d_embed_f32) {
             llm_embed_bwd_f32_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_embed_f32, grad_buf[ping], tokens_d, N, H);
@@ -749,7 +870,57 @@ struct LLMModel {
                     d_embed_f32, d_lm_head, (long)V * H);
             }
         }
+    }
 
+    // 100% CUDA-Graph-capturable async forward + chunked CE (+ optional backward).
+    // Caller must zero `loss_accum` before the grad-accum loop; loss is accumulated into `loss_accum`.
+    void forward_backward_async(const int* tokens_d, const int* targets_d, const float* loss_mask_d,
+            int B, int T, float grad_scale_val, const float* grad_scale_d, bool do_bwd, cudaStream_t stream) {
+        assert(B <= max_B && T <= max_T);
+        int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
+        int N = B * T;
+
+        // 1. Embedding lookup -> x_in[0]
+        llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
+            x_in[0], embed, tokens_d, N, H);
+
+        // 2. L Transformer layers
+        for (int l = 0; l < L; l++) {
+            int slot = grad_checkpoint ? 0 : l;
+            layer_forward(l, x_in[l], x_in[l + 1], acts[slot], B, T, stream);
+        }
+
+        // 3. Final RMSNorm -> h_final
+        launch_llm_rmsnorm_fwd(h_final, inv_rms_final, x_in[L], final_norm, N, H, cfg.rms_norm_eps, stream);
+
+        // 4. Chunked LM-Head + Cross-Entropy (+ backward into tmp_h and d_lm_head)
+        for (int c = 0; c < N; c += ce_chunk) {
+            int cn = (c + ce_chunk <= N) ? ce_chunk : (N - c);
+            be->linear_fwd(h_final + (long)c * H, lm_head, logits_chunk, cn, V, H, stream);
+            llm_ce_chunk_kernel<<<cn, 512, 0, stream>>>(
+                logits_chunk, targets_d + c, loss_mask_d ? (loss_mask_d + c) : nullptr,
+                loss_accum, cn, V, grad_scale_val, grad_scale_d, do_bwd);
+            if (do_bwd) {
+                be->linear_bwd_dx(logits_chunk, lm_head, tmp_h + (long)c * H, cn, V, H, stream);
+                if (d_lm_head) {
+                    float beta_lm = (cfg.tie_word_embeddings && c == 0) ? 0.0f : 1.0f;
+                    be->linear_bwd_dw(logits_chunk, h_final + (long)c * H, d_lm_head, cn, V, H, stream, 1.0f, beta_lm);
+                }
+            }
+        }
+
+        if (do_bwd) {
+            layers_backward(tokens_d, B, T, stream);
+        }
+    }
+
+    // Synchronous convenience wrapper (used by parity tests & simple callers).
+    float forward_backward(const int* tokens_d, const int* targets_d, const float* loss_mask_d,
+            int B, int T, float grad_scale, bool do_bwd, cudaStream_t stream) {
+        LLM_CUDA_CHECK(cudaMemsetAsync(loss_accum, 0, sizeof(float), stream));
+        forward_backward_async(tokens_d, targets_d, loss_mask_d, B, T, grad_scale, nullptr, do_bwd, stream);
+        float loss_sum = 0.0f;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(&loss_sum, loss_accum, sizeof(float), cudaMemcpyDeviceToHost, stream));
         LLM_CUDA_CHECK(cudaStreamSynchronize(stream));
         return loss_sum;
     }

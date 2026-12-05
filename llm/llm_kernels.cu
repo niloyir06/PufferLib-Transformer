@@ -92,13 +92,43 @@ __global__ void llm_add_llm_to_f32_kernel(float* __restrict__ dst_f32,
 
 __global__ void llm_add_tensors_kernel(llm_t* __restrict__ dst,
         const llm_t* __restrict__ a, const llm_t* __restrict__ b, long n) {
+#if !defined(LLM_PRECISION_FLOAT)
+    long idx8 = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long base = idx8 * 8;
+    if (base + 7 < n) {
+        uint4 va = __ldg(((const uint4*)a) + idx8);
+        uint4 vb = __ldg(((const uint4*)b) + idx8);
+        __nv_bfloat162* pa = (__nv_bfloat162*)&va;
+        __nv_bfloat162* pb = (__nv_bfloat162*)&vb;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float2 fa = __bfloat1622float2(pa[k]);
+            float2 fb = __bfloat1622float2(pb[k]);
+            pa[k] = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+        }
+        ((uint4*)dst)[idx8] = va;
+    } else {
+        for (long i = base; i < n; i++) {
+            dst[i] = llm_from_f32(llm_to_f32(a[i]) + llm_to_f32(b[i]));
+        }
+    }
+#else
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
-    dst[idx] = llm_from_f32(llm_to_f32(a[idx]) + llm_to_f32(b[idx]));
+    dst[idx] = a[idx] + b[idx];
+#endif
+}
+
+static inline int llm_vec8_grid(long n) {
+#if !defined(LLM_PRECISION_FLOAT)
+    return llm_grid((n + 7) / 8);
+#else
+    return llm_grid(n);
+#endif
 }
 
 // ============================================================================
-// 2. Learnable RMSNorm (with gamma) + Fused Residual Add
+// 2. Learnable RMSNorm (with gamma) + Fused Residual Add (128-bit vectorized BF16)
 // ============================================================================
 
 __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
@@ -111,6 +141,42 @@ __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
     llm_t* yr = out + (long)row * H;
 
     float ss = 0.0f;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((H & 7) == 0) {
+        int H8 = H >> 3;
+        const uint4* x8 = (const uint4*)xr;
+        const uint4* g8 = (const uint4*)gamma;
+        uint4* y8 = (uint4*)yr;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 vx = __ldg(x8 + i);
+            const __nv_bfloat162* px = (const __nv_bfloat162*)&vx;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 f = __bfloat1622float2(px[k]);
+                ss += f.x * f.x + f.y * f.y;
+            }
+        }
+        ss = llm_block_sum(ss, smem);
+        float inv_rms = rsqrtf(ss / (float)H + eps);
+        if (threadIdx.x == 0 && inv_rms_out) inv_rms_out[row] = inv_rms;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 vx = __ldg(x8 + i);
+            uint4 vg = __ldg(g8 + i);
+            __nv_bfloat162* px = (__nv_bfloat162*)&vx;
+            const __nv_bfloat162* pg = (const __nv_bfloat162*)&vg;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 fx = __bfloat1622float2(px[k]);
+                float2 fg = __bfloat1622float2(pg[k]);
+                __nv_bfloat162 xn = __floats2bfloat162_rn(fx.x * inv_rms, fx.y * inv_rms);
+                float2 fxn = __bfloat1622float2(xn);
+                px[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+            }
+            y8[i] = vx;
+        }
+        return;
+    }
+#endif
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float v = llm_to_f32(xr[i]);
         ss += v * v;
@@ -121,7 +187,6 @@ __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
 
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float v = llm_to_f32(xr[i]) * inv_rms;
-        // Match HF Llama/Qwen2 RMSNorm: cast normalized value to dtype then multiply gamma
         float xn = llm_to_f32(llm_from_f32(v));
         yr[i] = llm_from_f32(xn * llm_to_f32(gamma[i]));
     }
@@ -140,6 +205,50 @@ __global__ void llm_add_rmsnorm_fwd_kernel(llm_t* __restrict__ sum_out,
     llm_t* nr = norm_out + (long)row * H;
 
     float ss = 0.0f;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((H & 7) == 0) {
+        int H8 = H >> 3;
+        const uint4* a8 = (const uint4*)ar;
+        const uint4* b8 = (const uint4*)br;
+        const uint4* g8 = (const uint4*)gamma;
+        uint4* s8 = (uint4*)sr;
+        uint4* n8 = (uint4*)nr;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 va = __ldg(a8 + i);
+            uint4 vb = __ldg(b8 + i);
+            __nv_bfloat162* pa = (__nv_bfloat162*)&va;
+            const __nv_bfloat162* pb = (const __nv_bfloat162*)&vb;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 fa = __bfloat1622float2(pa[k]);
+                float2 fb = __bfloat1622float2(pb[k]);
+                pa[k] = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+                float2 fs = __bfloat1622float2(pa[k]);
+                ss += fs.x * fs.x + fs.y * fs.y;
+            }
+            s8[i] = va;
+        }
+        ss = llm_block_sum(ss, smem);
+        float inv_rms = rsqrtf(ss / (float)H + eps);
+        if (threadIdx.x == 0 && inv_rms_out) inv_rms_out[row] = inv_rms;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 vs = s8[i];
+            uint4 vg = __ldg(g8 + i);
+            __nv_bfloat162* ps = (__nv_bfloat162*)&vs;
+            const __nv_bfloat162* pg = (const __nv_bfloat162*)&vg;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 fs = __bfloat1622float2(ps[k]);
+                float2 fg = __bfloat1622float2(pg[k]);
+                __nv_bfloat162 xn = __floats2bfloat162_rn(fs.x * inv_rms, fs.y * inv_rms);
+                float2 fxn = __bfloat1622float2(xn);
+                ps[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+            }
+            n8[i] = vs;
+        }
+        return;
+    }
+#endif
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float s = llm_to_f32(ar[i]) + llm_to_f32(br[i]);
         llm_t sb = llm_from_f32(s);
@@ -173,6 +282,54 @@ __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
     float r = inv_rms[row];
 
     float dot = 0.0f;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((H & 7) == 0) {
+        int H8 = H >> 3;
+        const uint4* dy8 = (const uint4*)dyr;
+        const uint4* x8 = (const uint4*)xr;
+        const uint4* g8 = (const uint4*)gamma;
+        const uint4* r8 = rr ? (const uint4*)rr : nullptr;
+        uint4* dx8 = (uint4*)dxr;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 vdy = __ldg(dy8 + i), vx = __ldg(x8 + i), vg = __ldg(g8 + i);
+            const __nv_bfloat162* pdy = (const __nv_bfloat162*)&vdy;
+            const __nv_bfloat162* px = (const __nv_bfloat162*)&vx;
+            const __nv_bfloat162* pg = (const __nv_bfloat162*)&vg;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 fdy = __bfloat1622float2(pdy[k]);
+                float2 fx = __bfloat1622float2(px[k]);
+                float2 fg = __bfloat1622float2(pg[k]);
+                dot += (fdy.x * fg.x) * fx.x + (fdy.y * fg.y) * fx.y;
+            }
+        }
+        dot = llm_block_sum(dot, smem);
+        float coeff = (r * r / (float)H) * dot;
+        for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+            uint4 vdy = __ldg(dy8 + i), vx = __ldg(x8 + i), vg = __ldg(g8 + i);
+            uint4 vr = r8 ? __ldg(r8 + i) : make_uint4(0, 0, 0, 0);
+            __nv_bfloat162* pdy = (__nv_bfloat162*)&vdy;
+            const __nv_bfloat162* px = (const __nv_bfloat162*)&vx;
+            const __nv_bfloat162* pg = (const __nv_bfloat162*)&vg;
+            const __nv_bfloat162* pr = (const __nv_bfloat162*)&vr;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 fdy = __bfloat1622float2(pdy[k]);
+                float2 fx = __bfloat1622float2(px[k]);
+                float2 fg = __bfloat1622float2(pg[k]);
+                float d0 = r * (fdy.x * fg.x - coeff * fx.x);
+                float d1 = r * (fdy.y * fg.y - coeff * fx.y);
+                if (r8) {
+                    float2 fr = __bfloat1622float2(pr[k]);
+                    d0 += fr.x; d1 += fr.y;
+                }
+                pdy[k] = __floats2bfloat162_rn(d0, d1);
+            }
+            dx8[i] = vdy;
+        }
+        return;
+    }
+#endif
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float gd = llm_to_f32(dyr[i]) * llm_to_f32(gamma[i]);
         dot += gd * llm_to_f32(xr[i]);
@@ -1270,7 +1427,7 @@ static inline void launch_llm_flash_bwd(
 #endif
 
 // ============================================================================
-// 6. SwiGLU Forward & Backward (fused [gate | up] layout: (N, 2*F) <-> (N, F))
+// 6. SwiGLU Forward & Backward (128-bit vectorized BF16, fused [gate | up])
 // ============================================================================
 
 __device__ __forceinline__ float llm_sigmoid(float x) {
@@ -1279,6 +1436,31 @@ __device__ __forceinline__ float llm_sigmoid(float x) {
 
 __global__ void llm_swiglu_fwd_kernel(llm_t* __restrict__ dst,
         const llm_t* __restrict__ pre, int N, int F) {
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((F & 7) == 0) {
+        int F8 = F >> 3;
+        long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+        long total = (long)N * F8;
+        if (idx >= total) return;
+        int col8 = (int)(idx % F8);
+        int row = (int)(idx / F8);
+        const uint4* pr = (const uint4*)(pre + (long)row * 2 * F);
+        uint4 vg = __ldg(pr + col8);
+        uint4 vu = __ldg(pr + F8 + col8);
+        __nv_bfloat162* pg = (__nv_bfloat162*)&vg;
+        const __nv_bfloat162* pu = (const __nv_bfloat162*)&vu;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float2 fg = __bfloat1622float2(pg[k]);
+            float2 fu = __bfloat1622float2(pu[k]);
+            pg[k] = __floats2bfloat162_rn(
+                (fg.x * llm_sigmoid(fg.x)) * fu.x,
+                (fg.y * llm_sigmoid(fg.y)) * fu.y);
+        }
+        ((uint4*)dst)[idx] = vg;
+        return;
+    }
+#endif
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long total = (long)N * F;
     if (idx >= total) return;
@@ -1293,6 +1475,38 @@ __global__ void llm_swiglu_fwd_kernel(llm_t* __restrict__ dst,
 __global__ void llm_swiglu_bwd_kernel(llm_t* __restrict__ dpre,
         const llm_t* __restrict__ dy, const llm_t* __restrict__ pre,
         int N, int F) {
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((F & 7) == 0) {
+        int F8 = F >> 3;
+        long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+        long total = (long)N * F8;
+        if (idx >= total) return;
+        int col8 = (int)(idx % F8);
+        int row = (int)(idx / F8);
+        const uint4* pr = (const uint4*)(pre + (long)row * 2 * F);
+        uint4* dpr = (uint4*)(dpre + (long)row * 2 * F);
+        uint4 vg = __ldg(pr + col8);
+        uint4 vu = __ldg(pr + F8 + col8);
+        uint4 vd = __ldg(((const uint4*)dy) + idx);
+        __nv_bfloat162* pg = (__nv_bfloat162*)&vg;
+        __nv_bfloat162* pu = (__nv_bfloat162*)&vu;
+        const __nv_bfloat162* pd = (const __nv_bfloat162*)&vd;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float2 fg = __bfloat1622float2(pg[k]);
+            float2 fu = __bfloat1622float2(pu[k]);
+            float2 fd = __bfloat1622float2(pd[k]);
+            float s0 = llm_sigmoid(fg.x), s1 = llm_sigmoid(fg.y);
+            pg[k] = __floats2bfloat162_rn(
+                fd.x * fu.x * s0 * (1.0f + fg.x * (1.0f - s0)),
+                fd.y * fu.y * s1 * (1.0f + fg.y * (1.0f - s1)));
+            pu[k] = __floats2bfloat162_rn(fd.x * fg.x * s0, fd.y * fg.y * s1);
+        }
+        dpr[col8] = vg;
+        dpr[F8 + col8] = vu;
+        return;
+    }
+#endif
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long total = (long)N * F;
     if (idx >= total) return;
@@ -1308,22 +1522,26 @@ __global__ void llm_swiglu_bwd_kernel(llm_t* __restrict__ dpre,
     dpr[F + col] = llm_from_f32(d * g * s);
 }
 
+static inline int llm_swiglu_grid(int N, int F) {
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((F & 7) == 0) return llm_grid((long)N * (F >> 3));
+#endif
+    return llm_grid((long)N * F);
+}
+
 // ============================================================================
-// 7. Chunked Fused LM-Head Cross-Entropy (in-place d_logits, supports V=152K+)
+// 7. Chunked Fused LM-Head Cross-Entropy (2-pass online softmax + 128-bit uint4 + exp2f!)
 // ============================================================================
 
-// For each row r in [0..C-1]:
-//   if target[r] >= 0 and mask[r] > 0:
-//       loss_sum += -(logits[r, target] - lse)
-//       valid_count += 1
-//       if do_bwd: logits[r, v] = (softmax(v) - (v == target)) * grad_scale
-//   else:
-//       if do_bwd: logits[r, v] = 0
+// Device-pointer grad_scale_d allows 100% CUDA Graph capture with dynamic valid token counts!
 __global__ void llm_ce_chunk_kernel(llm_t* __restrict__ logits,
         const int* __restrict__ targets, const float* __restrict__ loss_mask,
         float* __restrict__ loss_sum_out, int C, int V,
-        float grad_scale, bool do_bwd) {
+        float grad_scale_val, const float* __restrict__ grad_scale_d, bool do_bwd) {
     __shared__ float smem[32];
+#if !defined(LLM_PRECISION_FLOAT)
+    __shared__ float smem2[32];
+#endif
     int r = blockIdx.x;
     if (r >= C) return;
 
@@ -1334,11 +1552,88 @@ __global__ void llm_ce_chunk_kernel(llm_t* __restrict__ logits,
 
     if (!valid) {
         if (do_bwd) {
+#if !defined(LLM_PRECISION_FLOAT)
+            if ((V & 7) == 0) {
+                uint4 z = make_uint4(0, 0, 0, 0);
+                uint4* r8 = (uint4*)row;
+                int V8 = V >> 3;
+                for (int v = threadIdx.x; v < V8; v += blockDim.x) r8[v] = z;
+                return;
+            }
+#endif
             llm_t z = llm_from_f32(0.0f);
             for (int v = threadIdx.x; v < V; v += blockDim.x) row[v] = z;
         }
         return;
     }
+
+    float gscale = grad_scale_d ? grad_scale_d[0] : grad_scale_val;
+
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((V & 7) == 0) {
+        // Online 1-pass (max_log2, sum_exp2) with 128-bit uint4 loads -> cuts HBM reads by 33%!
+        int V8 = V >> 3;
+        uint4* r8 = (uint4*)row;
+        float m_loc = -1e30f;
+        float s_loc = 0.0f;
+        for (int i = threadIdx.x; i < V8; i += blockDim.x) {
+            uint4 raw = __ldg(r8 + i);
+            const __nv_bfloat162* p = (const __nv_bfloat162*)&raw;
+            float vals[8];
+            float m_chunk = -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float2 f = __bfloat1622float2(p[k]);
+                vals[2 * k]     = f.x * LLM_LOG2E;
+                vals[2 * k + 1] = f.y * LLM_LOG2E;
+                m_chunk = fmaxf(m_chunk, fmaxf(vals[2 * k], vals[2 * k + 1]));
+            }
+            float m_new = fmaxf(m_loc, m_chunk);
+            float alpha = (m_loc <= -1e29f) ? 0.0f : exp2f(m_loc - m_new);
+            float e_sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) e_sum += exp2f(vals[j] - m_new);
+            s_loc = s_loc * alpha + e_sum;
+            m_loc = m_new;
+        }
+
+        // Block-wide online softmax reduction across threads
+        float m_blk = llm_block_max(m_loc, smem);
+        float s_adj = (m_loc <= -1e29f) ? 0.0f : (s_loc * exp2f(m_loc - m_blk));
+        float s_blk = llm_block_sum(s_adj, smem2);
+        float lse_nat = (m_blk + log2f(s_blk)) * (1.0f / LLM_LOG2E);
+        float inv_s = 1.0f / s_blk;
+
+        if (threadIdx.x == 0 && loss_sum_out) {
+            float tgt_logit = __bfloat162float(row[tgt]);
+            atomicAdd(loss_sum_out, (lse_nat - tgt_logit) * msk);
+        }
+
+        if (do_bwd) {
+            __syncthreads(); // ensure thread 0 finished reading row[tgt] before in-place overwrite
+            float sc = gscale * msk;
+            int tgt8 = tgt >> 3;
+            int tgt_rem = tgt & 7;
+            for (int i = threadIdx.x; i < V8; i += blockDim.x) {
+                uint4 raw = r8[i];
+                __nv_bfloat162* p = (__nv_bfloat162*)&raw;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    float2 f = __bfloat1622float2(p[k]);
+                    float p0 = exp2f(f.x * LLM_LOG2E - m_blk) * inv_s;
+                    float p1 = exp2f(f.y * LLM_LOG2E - m_blk) * inv_s;
+                    if (i == tgt8) {
+                        if (2 * k == tgt_rem) p0 -= 1.0f;
+                        if (2 * k + 1 == tgt_rem) p1 -= 1.0f;
+                    }
+                    p[k] = __floats2bfloat162_rn(p0 * sc, p1 * sc);
+                }
+                r8[i] = raw;
+            }
+        }
+        return;
+    }
+#endif
 
     float max_v = -1e30f;
     for (int v = threadIdx.x; v < V; v += blockDim.x) {
@@ -1360,7 +1655,8 @@ __global__ void llm_ce_chunk_kernel(llm_t* __restrict__ logits,
     }
 
     if (do_bwd) {
-        float sc = grad_scale * msk;
+        __syncthreads(); // ensure thread 0 finished reading row[tgt] before in-place overwrite
+        float sc = gscale * msk;
         for (int v = threadIdx.x; v < V; v += blockDim.x) {
             float p = __expf(llm_to_f32(row[v]) - max_v) * inv_sum;
             float g = (v == tgt) ? (p - 1.0f) * sc : p * sc;
