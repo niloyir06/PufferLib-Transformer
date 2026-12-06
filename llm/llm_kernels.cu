@@ -1723,3 +1723,69 @@ __global__ void llm_ce_chunk_kernel(llm_t* __restrict__ logits,
         }
     }
 }
+
+// ============================================================================
+// Active-Token Row Gather / Scatter (for skipping masked tokens in lm_head)
+// ============================================================================
+
+// dst[i, 0..H-1] = src[indices[i], 0..H-1]   (grid = n_rows, block = 256)
+__global__ void llm_gather_rows_kernel(
+        llm_t* __restrict__ dst,
+        const llm_t* __restrict__ src,
+        const int* __restrict__ indices,
+        int n_rows, int H) {
+    int i = blockIdx.x;
+    if (i >= n_rows) return;
+    int r = indices[i];
+    llm_t* drow = dst + (long)i * H;
+    const llm_t* srow = src + (long)r * H;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((H & 7) == 0) {
+        int H8 = H >> 3;
+        uint4* d8 = (uint4*)drow;
+        const uint4* s8 = (const uint4*)srow;
+        for (int j = threadIdx.x; j < H8; j += blockDim.x) d8[j] = __ldg(s8 + j);
+        return;
+    }
+#else
+    if ((H & 3) == 0) {
+        int H4 = H >> 2;
+        uint4* d4 = (uint4*)drow;
+        const uint4* s4 = (const uint4*)srow;
+        for (int j = threadIdx.x; j < H4; j += blockDim.x) d4[j] = __ldg(s4 + j);
+        return;
+    }
+#endif
+    for (int j = threadIdx.x; j < H; j += blockDim.x) drow[j] = srow[j];
+}
+
+// dst[indices[i], 0..H-1] = src[i, 0..H-1]   (indices are unique; caller zeros dst first)
+__global__ void llm_scatter_rows_kernel(
+        llm_t* __restrict__ dst,
+        const llm_t* __restrict__ src,
+        const int* __restrict__ indices,
+        int n_rows, int H) {
+    int i = blockIdx.x;
+    if (i >= n_rows) return;
+    int r = indices[i];
+    llm_t* drow = dst + (long)r * H;
+    const llm_t* srow = src + (long)i * H;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((H & 7) == 0) {
+        int H8 = H >> 3;
+        uint4* d8 = (uint4*)drow;
+        const uint4* s8 = (const uint4*)srow;
+        for (int j = threadIdx.x; j < H8; j += blockDim.x) d8[j] = __ldg(s8 + j);
+        return;
+    }
+#else
+    if ((H & 3) == 0) {
+        int H4 = H >> 2;
+        uint4* d4 = (uint4*)drow;
+        const uint4* s4 = (const uint4*)srow;
+        for (int j = threadIdx.x; j < H4; j += blockDim.x) d4[j] = __ldg(s4 + j);
+        return;
+    }
+#endif
+    for (int j = threadIdx.x; j < H; j += blockDim.x) drow[j] = srow[j];
+}

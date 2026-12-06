@@ -867,6 +867,127 @@ def test_fp8_and_multigpu_ddp():
     print()
 
 
+def test_lossless_speedups_parity():
+    print("=== [Test 13] Lossless Speedups Parity (Active-LM, Varlen-GRPO, Keep-Layers, Async NF4) ===")
+    # 1. Direct CUDA tensor/gradient parity (FP32 & BF16):
+    #    - Active-token SFT lm_head vs full lm_head (Full & LoRA, sparse 39% mask, keep=2/4)
+    #    - Varlen doc_id-packed + active-token GRPO vs unpacked left-padded GRPO
+    subprocess.run([COMP_F32, "speedup_parity"], check=True)
+    subprocess.run([COMP_BF16, "speedup_parity"], check=True)
+
+    # 2. End-to-end CLI parity across selective keep-layers (0, 2, -1 auto vs grad-ckpt=0),
+    #    sparse-mask split CUDA Graphs vs eager (--cudagraphs=0), async double-buffered NF4 QLoRA,
+    #    and varlen-packed GRPO (LoRA & Full-weight with KL)!
+    torch.manual_seed(1313)
+    c = Qwen2Config(
+        vocab_size=256, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=128, rms_norm_eps=1e-6, rope_theta=1000000.0,
+        tie_word_embeddings=True,
+    )
+    base_model = Qwen2ForCausalLM(c).to(torch.bfloat16).eval()
+    rng = np.random.default_rng(1313)
+    nseq, T = 16, 64
+    toks = rng.integers(1, c.vocab_size, size=(nseq, T), dtype=np.int32)
+    tgts = np.full((nseq, T), -100, dtype=np.int32); tgts[:, :-1] = toks[:, 1:]
+    # 40% active mask (just like GSM8K SFT!) to trigger sparse_lm=1 + split CUDA graphs
+    msks = np.zeros((nseq, T), dtype=np.float32)
+    msks[:, 38:T - 1] = 1.0
+    docs = np.zeros((nseq, T), dtype=np.int32)
+    poss = np.tile(np.arange(T, dtype=np.int32), (nseq, 1))
+
+    def read_bf16_w(p):
+        raw = open(p, "rb").read()
+        hdr_sz = 80 + (c.hidden_size // c.num_attention_heads // 2) * 4
+        return (np.frombuffer(raw[hdr_sz:], dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+    with tempfile.TemporaryDirectory() as td:
+        bf16_puf = os.path.join(td, "m4_bf16.pufllm")
+        nf4_puf = os.path.join(td, "m4_nf4.pufllm")
+        data_p = os.path.join(td, "sparse_sft.pufdata")
+        grpo_p = os.path.join(td, "varlen_grpo.pufgrpo")
+        export_model_obj(base_model, bf16_puf, dtype="bf16")
+        export_model_obj(base_model, nf4_puf, dtype="nf4")
+        with open(data_p, "wb") as fp:
+            fp.write(struct.pack("<4I", 0x54444650, 2, nseq, T))
+            fp.write(toks.tobytes()); fp.write(tgts.tobytes()); fp.write(msks.tobytes())
+            fp.write(docs.tobytes()); fp.write(poss.tobytes())
+
+        # Check LoRA & QLoRA-NF4 (async double-buffered dequant!) across keep_layers={4, 2, 0, -1} & cg={1, 0}
+        for tag, mod_p in [("LoRA_Sparse", bf16_puf), ("QLoRA_AsyncNF4_Sparse", nf4_puf)]:
+            out_ref = os.path.join(td, f"{tag}_k4_cg1.pufllm")
+            base_cmd = [
+                PUFFER_LLM, "sft", f"--model={mod_p}", f"--data={data_p}",
+                "--batch=2", f"--seq={T}", "--accum=2", "--steps=5", "--warmup=1",
+                "--lr=2e-3", "--lora-rank=8", "--lora-alpha=16", "--seed=91", "--log-interval=1",
+            ]
+            r_ref = subprocess.run(base_cmd + ["--grad-ckpt=0", "--cudagraphs=1", f"--out={out_ref}"],
+                                   check=True, capture_output=True, text=True)
+            assert "sparse_lm=1" in r_ref.stdout and "keep=4/4" in r_ref.stdout, r_ref.stdout
+            w_ref = read_bf16_w(out_ref)
+            ref_losses = [float(ln.split("loss=")[1].split()[0]) for ln in r_ref.stdout.splitlines() if "step=" in ln]
+
+            for cfg_name, flags, expect_keep in [
+                ("keep=2/4,cg=1", ["--keep-layers=2", "--cudagraphs=1"], "keep=2/4"),
+                ("keep=0/4,cg=1", ["--keep-layers=0", "--cudagraphs=1"], "keep=0/4"),
+                ("keep=auto,cg=1", ["--keep-layers=-1", "--cudagraphs=1"], "keep=4/4"),
+                ("keep=2/4,cg=0", ["--keep-layers=2", "--cudagraphs=0"], "keep=2/4"),
+            ]:
+                out_t = os.path.join(td, f"{tag}_{cfg_name.replace('/', '_').replace(',', '_')}.pufllm")
+                r_t = subprocess.run(base_cmd + flags + [f"--out={out_t}"],
+                                     check=True, capture_output=True, text=True)
+                assert expect_keep in r_t.stdout, f"[{tag} {cfg_name}] expected {expect_keep} in:\n{r_t.stdout}"
+                w_t = read_bf16_w(out_t)
+                max_d = float(np.abs(w_ref - w_t).max())
+                eq_f = float((w_ref == w_t).mean())
+                t_losses = [float(ln.split("loss=")[1].split()[0]) for ln in r_t.stdout.splitlines() if "step=" in ln]
+                assert all(abs(a - b) <= 1.5e-4 for a, b in zip(ref_losses, t_losses)), (
+                    f"[{tag} {cfg_name}] loss drift: {ref_losses} vs {t_losses}")
+                assert max_d < 1e-5 and eq_f == 1.0, (
+                    f"[{tag} {cfg_name}] should be 100% bit-exact: max_d={max_d:.3e}, eq={eq_f:.4%}")
+            print(f"  [PASS {tag}] keep={{4/4, 2/4, 0/4, auto}} & cg={{1,0}} 100.00% bit-exact!")
+
+        # Build left-padded GRPO prompt bank (real prompt 6..8 of 32 + max_new=16 -> L_seq=21..23, 2 fit in T_full=48 -> 1/2mb!)
+        num_p, P_len = 8, 32
+        g_prompts = np.full((num_p, P_len), 1, dtype=np.int32)
+        g_starts = np.array([25, 24, 26, 25, 24, 26, 25, 24], dtype=np.int32)
+        for pi in range(num_p):
+            g_prompts[pi, g_starts[pi]:] = rng.integers(2, c.vocab_size, size=P_len - g_starts[pi], dtype=np.int32)
+        g_ans = np.array([42, 7, 13, 99, 5, 11, 21, 8], dtype=np.int32)
+        offsets = [0]; chunks = []
+        for tid in range(c.vocab_size):
+            s = f" {tid % 50}".encode("ascii")
+            chunks.append(s); offsets.append(offsets[-1] + len(s))
+        blob = b"".join(chunks)
+        with open(grpo_p, "wb") as fp:
+            fp.write(struct.pack("<8I", 0x50524750, 2, num_p, P_len, c.vocab_size, 0, 1, len(blob)))
+            fp.write(g_prompts.tobytes()); fp.write(g_starts.tobytes()); fp.write(g_ans.tobytes())
+            fp.write(np.array(offsets, dtype=np.int32).tobytes()); fp.write(blob)
+
+        # Verify GRPO varlen packing + split CUDA graphs (LoRA keep=2/4 vs cg=0, and Full-weight KL!)
+        g_common = [
+            PUFFER_LLM, "grpo", f"--model={bf16_puf}", f"--data={grpo_p}",
+            "--prompts=2", "--group=4", "--max-new=16", "--grpo-epochs=2",
+            "--batch=4", "--steps=3", "--warmup=1", "--lr=2e-3",
+            "--temp=0.8", "--top-k=20", "--kl-coef=0.04", "--seed=61", "--log-interval=1",
+        ]
+        og1 = os.path.join(td, "grpo_lora_cg1.pufllm")
+        og0 = os.path.join(td, "grpo_lora_cg0.pufllm")
+        rg1 = subprocess.run(g_common + ["--lora-rank=8", "--lora-alpha=16", "--keep-layers=2", "--cudagraphs=1", f"--out={og1}"],
+                             check=True, capture_output=True, text=True)
+        rg0 = subprocess.run(g_common + ["--lora-rank=8", "--lora-alpha=16", "--keep-layers=4", "--cudagraphs=0", f"--out={og0}"],
+                             check=True, capture_output=True, text=True)
+        assert "[pack=1/2mb]" in rg1.stdout, f"Expected FFD packing 1/2mb in GRPO:\n{rg1.stdout}"
+        assert "skipped=0" in rg1.stdout
+        wg1, wg0 = read_bf16_w(og1), read_bf16_w(og0)
+        assert float(np.abs(wg1 - wg0).max()) < 1e-5 and float((wg1 == wg0).mean()) == 1.0, "GRPO split-graph != eager!"
+        # Also verify Full-weight GRPO with KL + split graphs + varlen packing (exercises rebase_params on lm_head!)
+        rgf = subprocess.run(g_common + ["--lora-rank=0", "--keep-layers=2", "--cudagraphs=1"],
+                             check=True, capture_output=True, text=True)
+        assert "[pack=1/2mb]" in rgf.stdout and "skipped=0" in rgf.stdout, rgf.stdout
+        print("  [PASS Varlen-Packed GRPO CLI] pack=1/2mb | LoRA (keep=2/4, cg=1) == (keep=4/4, cg=0) bit-exact | Full-KL ok!\n")
+
+
 def main():
     print("================ PUFFERLIB-LLM FULL AUTOMATED TEST SUITE ================\n")
     test_llm_parity.main()
@@ -880,7 +1001,8 @@ def main():
     test_qlora_nf4_end_to_end()
     test_checkpoint_resume_exact_parity()
     test_fp8_and_multigpu_ddp()
-    print("================ ALL 12 AUTOMATED TEST GROUPS PASSED! ================")
+    test_lossless_speedups_parity()
+    print("================ ALL 13 AUTOMATED TEST GROUPS PASSED! ================")
 
 
 if __name__ == "__main__":

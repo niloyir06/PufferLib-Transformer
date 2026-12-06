@@ -95,49 +95,45 @@ __global__ void llm_nf4_quantize_kernel(
     out_data[blk * 32 + lane] = (uint8_t)(q0 | (q1 << 4));
 }
 
-// High-bandwidth NF4 -> llm_t dequantization (vectorized uint4: 32 weights per thread!).
-// 1 thread reads 16 packed bytes (32 weights, all inside ONE 64-element scale block!) and writes 32 llm_t values.
+// High-bandwidth coalesced NF4 -> llm_t dequantization (8 weights/thread + warp-register LUT!).
+// - 100% coalesced: 32 lanes read 128B (uint32/lane) and write 512B contiguous (uint4/lane in BF16)
+// - Zero constant-cache serialization: 16-entry NF4 codebook lives in lane registers via __shfl_sync!
 __global__ void llm_nf4_dequant_kernel(
         llm_t* __restrict__ dst,
         const uint8_t* __restrict__ data,
         const float* __restrict__ scales,
-        long num_chunks32) {
+        long num_chunks8) {
     long c = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= num_chunks32) return;
+    long c_safe = (c < num_chunks8) ? c : 0;
 
-    // Chunk c covers weights [32*c .. 32*c + 31], all sharing scale[c >> 1]!
-    float sc = __ldg(scales + (c >> 1));
-    uint4 packed = __ldg((const uint4*)data + c);
-    uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+    // Load 16-entry NF4 LUT into warp registers once (lanes 0..15 and 16..31 each hold all 16 levels)
+    float my_lut = c_nf4_lut[threadIdx.x & 15];
 
+    // Chunk c covers weights [8*c .. 8*c + 7], all sharing scale[c >> 3]!
+    float sc = __ldg(scales + (c_safe >> 3));
+    uint32_t u = __ldg((const uint32_t*)data + c_safe);
+
+    float vals[8];
+    #pragma unroll
+    for (int b = 0; b < 4; b++) {
+        uint32_t byte_v = (u >> (b * 8)) & 0xFFu;
+        vals[2 * b + 0] = __shfl_sync(0xffffffff, my_lut, (int)(byte_v & 0xFu), 16) * sc;
+        vals[2 * b + 1] = __shfl_sync(0xffffffff, my_lut, (int)((byte_v >> 4) & 0xFu), 16) * sc;
+    }
+
+    if (c >= num_chunks8) return;
 #if !defined(LLM_PRECISION_FLOAT)
-    uint4* dst8 = (uint4*)dst + c * 4;
+    uint4 out_v;
+    __nv_bfloat162* p = (__nv_bfloat162*)&out_v;
     #pragma unroll
-    for (int w = 0; w < 4; w++) {
-        uint32_t u = words[w];
-        uint4 out_v;
-        __nv_bfloat162* p = (__nv_bfloat162*)&out_v;
-        #pragma unroll
-        for (int b = 0; b < 4; b++) {
-            uint32_t byte_v = (u >> (b * 8)) & 0xFFu;
-            float f0 = c_nf4_lut[byte_v & 0xFu] * sc;
-            float f1 = c_nf4_lut[(byte_v >> 4) & 0xFu] * sc;
-            p[b] = __floats2bfloat162_rn(f0, f1);
-        }
-        dst8[w] = out_v;
+    for (int b = 0; b < 4; b++) {
+        p[b] = __floats2bfloat162_rn(vals[2 * b + 0], vals[2 * b + 1]);
     }
+    ((uint4*)dst)[c] = out_v;
 #else
-    float* dp = dst + c * 32;
-    #pragma unroll
-    for (int w = 0; w < 4; w++) {
-        uint32_t u = words[w];
-        #pragma unroll
-        for (int b = 0; b < 4; b++) {
-            uint32_t byte_v = (u >> (b * 8)) & 0xFFu;
-            dp[w * 8 + b * 2 + 0] = c_nf4_lut[byte_v & 0xFu] * sc;
-            dp[w * 8 + b * 2 + 1] = c_nf4_lut[(byte_v >> 4) & 0xFu] * sc;
-        }
-    }
+    float4* dst4 = (float4*)dst;
+    dst4[2 * c + 0] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+    dst4[2 * c + 1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
 #endif
 }
 
@@ -247,9 +243,9 @@ static void launch_llm_nf4_quantize(const LLMNF4Weight& qW, const llm_t* src, cu
 
 static void launch_llm_nf4_dequant(llm_t* dst, const LLMNF4Weight& qW, cudaStream_t stream) {
     LLM_CHECK(qW.cols % LLM_NF4_BLOCK == 0, "NF4 weight cols must be divisible by 64");
-    long num_chunks32 = (long)(qW.num_elems() / 32);
-    int grid = (int)((num_chunks32 + 255) / 256);
-    llm_nf4_dequant_kernel<<<grid, 256, 0, stream>>>(dst, qW.data, qW.scales, num_chunks32);
+    long num_chunks8 = (long)(qW.num_elems() / 8);
+    int grid = (int)((num_chunks8 + 255) / 256);
+    llm_nf4_dequant_kernel<<<grid, 256, 0, stream>>>(dst, qW.data, qW.scales, num_chunks8);
 }
 
 static void launch_llm_nf4_gemv_fwd(llm_t* Y, const llm_t* X, const LLMNF4Weight& qW,

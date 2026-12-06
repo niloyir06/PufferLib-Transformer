@@ -143,16 +143,21 @@ static void llm_shuffle_indices(int* perm, int n, uint64_t& rng) {
 }
 
 static double eval_sft_shard(LLMModel& m, const SFTShard& ev, int B, int T,
-        int* d_tok, int* d_tgt, float* d_msk, int* d_doc, int* d_pos, cudaStream_t stream) {
+        int* d_tok, int* d_tgt, float* d_msk, int* d_doc, int* d_pos,
+        int* d_act_idx, int* d_act_tgt, float* d_act_msk, cudaStream_t stream) {
     int N = B * T;
     int* h_tok = (int*)malloc((size_t)N * sizeof(int));
     int* h_tgt = (int*)malloc((size_t)N * sizeof(int));
     float* h_msk = (float*)malloc((size_t)N * sizeof(float));
     int* h_doc = (int*)malloc((size_t)N * sizeof(int));
     int* h_pos = (int*)malloc((size_t)N * sizeof(int));
+    int* h_aidx = (int*)malloc((size_t)N * sizeof(int));
+    int* h_atgt = (int*)malloc((size_t)N * sizeof(int));
+    float* h_amsk = (float*)malloc((size_t)N * sizeof(float));
     double loss_sum = 0.0, valid_sum = 0.0;
     for (int s = 0; s < ev.num_seqs; s += B) {
         int cur_b = (s + B <= ev.num_seqs) ? B : (ev.num_seqs - s);
+        int n_act = 0;
         for (int b = 0; b < cur_b; b++) {
             int idx = s + b;
             memcpy(h_tok + (size_t)b * T, ev.tokens + (size_t)idx * ev.seq_len, T * sizeof(int));
@@ -161,20 +166,42 @@ static double eval_sft_shard(LLMModel& m, const SFTShard& ev, int B, int T,
             memcpy(h_doc + (size_t)b * T, ev.doc_ids + (size_t)idx * ev.seq_len, T * sizeof(int));
             memcpy(h_pos + (size_t)b * T, ev.pos_ids + (size_t)idx * ev.seq_len, T * sizeof(int));
             for (int t = 0; t < T; t++) {
-                int tg = h_tgt[(size_t)b * T + t];
-                float mk = h_msk[(size_t)b * T + t];
-                if (tg >= 0 && mk > 0.0f) valid_sum += mk;
+                int r = b * T + t;
+                int tg = h_tgt[r];
+                float mk = h_msk[r];
+                if (tg >= 0 && mk > 0.0f) {
+                    valid_sum += mk;
+                    h_aidx[n_act] = r;
+                    h_atgt[n_act] = tg;
+                    h_amsk[n_act] = mk;
+                    n_act++;
+                }
             }
         }
+        if (n_act == 0) continue;
         int cur_n = cur_b * T;
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
-        LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
-        LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk, (size_t)cur_n * sizeof(float), cudaMemcpyHostToDevice, stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_doc, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
-        loss_sum += m.forward_backward(d_tok, d_tgt, d_msk, cur_b, T, 0.0f, false, stream, d_doc, d_pos);
+        if (n_act < (cur_n * 85) / 100) {
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_aidx, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, stream));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_atgt, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, stream));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_amsk, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, stream));
+            LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), stream));
+            m.layers_forward(d_tok, cur_b, T, stream, d_doc, d_pos);
+            m.lm_head_ce_active(d_act_idx, d_act_tgt, d_act_msk, n_act, cur_n, 0.0f, nullptr, false, stream);
+            float b_loss = 0.0f;
+            LLM_CUDA_CHECK(cudaMemcpyAsync(&b_loss, m.loss_accum, sizeof(float), cudaMemcpyDeviceToHost, stream));
+            LLM_CUDA_CHECK(cudaStreamSynchronize(stream));
+            loss_sum += (double)b_loss;
+        } else {
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt, (size_t)cur_n * sizeof(int), cudaMemcpyHostToDevice, stream));
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk, (size_t)cur_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+            loss_sum += m.forward_backward(d_tok, d_tgt, d_msk, cur_b, T, 0.0f, false, stream, d_doc, d_pos);
+        }
     }
     free(h_tok); free(h_tgt); free(h_msk); free(h_doc); free(h_pos);
+    free(h_aidx); free(h_atgt); free(h_amsk);
     return valid_sum > 0.0 ? (loss_sum / valid_sum) : 0.0;
 }
 
@@ -202,11 +229,23 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
-    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(), tc.use_fp8 != 0);
+    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(), tc.use_fp8 != 0, tc.keep_layers);
 
     LLMOptimizer opt;
     size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
     opt.init(&be);
+
+    // Quick sample of shard mask sparsity to decide which CUDA graphs to capture
+    bool shard_has_sparse = false, shard_has_dense = false;
+    int probe_n = shard.num_seqs < 256 ? shard.num_seqs : 256;
+    for (int s = 0; s < probe_n; s++) {
+        int act = 0;
+        const int* st = shard.targets + (size_t)s * shard.seq_len;
+        const float* sm = shard.mask + (size_t)s * shard.seq_len;
+        for (int t = 0; t < T; t++) if (st[t] >= 0 && sm[t] > 0.0f) act++;
+        if (act < (T * 85) / 100) shard_has_sparse = true;
+        else shard_has_dense = true;
+    }
 
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
@@ -214,12 +253,13 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     if (rank == 0) {
         const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
         const char* fp8_str = m.use_fp8 ? (m.fp8_ctx.hw_fp8 ? "fp8_hw" : "fp8_qdq") : "bf16";
-        printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | prec=%s | gpus=%d | ckpt=%d | cg=%d | shuf=%d | seed=%d | opt=%s\n",
+        printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | prec=%s | gpus=%d | ckpt=%d (keep=%d/%d) | cg=%d | shuf=%d | seed=%d | opt=%s\n",
             model_path, cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads,
             cfg.head_dim, cfg.vocab_size, mode_str, lc.rank, fp8_str, world_size,
-            tc.grad_checkpoint, tc.use_cudagraphs, tc.shuffle, tc.seed, tc.use_muon ? "Muon+AdamW" : "AdamW");
-        printf("[SFT] trainable=%.2fM | data=%d seqs (T=%d) | B=%d accum=%d (local=%d, eff_tok=%d) | VRAM=%.2f GB\n",
-            (double)trainable / 1e6, shard.num_seqs, T, B, tc.grad_accum_steps, local_accum,
+            (int)m.grad_checkpoint, m.stored_layers, cfg.num_layers, tc.use_cudagraphs, tc.shuffle, tc.seed,
+            tc.use_muon ? "Muon+AdamW" : "AdamW");
+        printf("[SFT] trainable=%.2fM | data=%d seqs (T=%d, sparse_lm=%d) | B=%d accum=%d (local=%d, eff_tok=%d) | VRAM=%.2f GB\n",
+            (double)trainable / 1e6, shard.num_seqs, T, (int)shard_has_sparse, B, tc.grad_accum_steps, local_accum,
             B * T * tc.grad_accum_steps, used_gb);
     }
 
@@ -227,48 +267,90 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&train_stream, cudaStreamNonBlocking));
 
     int *d_tok = nullptr, *d_tgt = nullptr, *d_doc = nullptr, *d_pos = nullptr;
-    float *d_msk = nullptr, *d_grad_scale = nullptr;
+    int *d_act_idx = nullptr, *d_act_tgt = nullptr;
+    float *d_msk = nullptr, *d_act_msk = nullptr, *d_grad_scale = nullptr;
     LLM_CUDA_CHECK(cudaMalloc(&d_tok, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_tgt, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_msk, (size_t)N * sizeof(float)));
     LLM_CUDA_CHECK(cudaMalloc(&d_doc, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMalloc(&d_pos, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_act_idx, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_act_tgt, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_act_msk, (size_t)N * sizeof(float)));
     LLM_CUDA_CHECK(cudaMalloc(&d_grad_scale, sizeof(float)));
     LLM_CUDA_CHECK(cudaMemset(d_tok, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_tgt, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_msk, 0, (size_t)N * sizeof(float)));
     LLM_CUDA_CHECK(cudaMemset(d_doc, 0, (size_t)N * sizeof(int)));
     LLM_CUDA_CHECK(cudaMemset(d_pos, 0, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_act_idx, 0, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_act_tgt, 0, (size_t)N * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMemset(d_act_msk, 0, (size_t)N * sizeof(float)));
     LLM_CUDA_CHECK(cudaMemset(d_grad_scale, 0, sizeof(float)));
     LLM_CUDA_CHECK(cudaStreamSynchronize(0));
 
     size_t step_N = (size_t)local_accum * N;
     int *h_tok = nullptr, *h_tgt = nullptr, *h_doc = nullptr, *h_pos = nullptr;
-    float *h_msk = nullptr, *h_grad_scale = nullptr, *h_loss_sum = nullptr;
+    int *h_act_idx = nullptr, *h_act_tgt = nullptr;
+    float *h_msk = nullptr, *h_act_msk = nullptr, *h_grad_scale = nullptr, *h_loss_sum = nullptr;
+    int *h_act_cnt = (int*)calloc((size_t)local_accum, sizeof(int));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_tok, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_tgt, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_msk, step_N * sizeof(float), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_doc, step_N * sizeof(int), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_pos, step_N * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_idx, step_N * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_tgt, step_N * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_msk, step_N * sizeof(float), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_grad_scale, sizeof(float), cudaHostAllocDefault));
     LLM_CUDA_CHECK(cudaHostAlloc(&h_loss_sum, sizeof(float), cudaHostAllocDefault));
 
-    // Optional full-microstep CUDA Graph capture (disabled in hardware FP8 descriptor mode)
+    // Optional CUDA Graph capture:
+    //  - Dense batches (>=85% active): single fused fwd_bwd_exec graph
+    //  - Sparse batches (<85% active, e.g. GSM8K SFT): split fwd_layers_exec + active lm_head + bwd_layers_exec!
     cudaGraphExec_t fwd_bwd_exec = nullptr;
+    cudaGraphExec_t fwd_layers_exec = nullptr;
+    cudaGraphExec_t bwd_layers_exec = nullptr;
     if (tc.use_cudagraphs != 0 && !(m.use_fp8 && m.fp8_ctx.hw_fp8)) {
-        m.zero_grads(train_stream);
-        LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));
-        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
-        LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
+        if (shard_has_dense) {
+            m.zero_grads(train_stream);
+            LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));
+            m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
 
-        cudaGraph_t graph = nullptr;
-        LLM_CUDA_CHECK(cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeRelaxed));
-        m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
-        LLM_CUDA_CHECK(cudaStreamEndCapture(train_stream, &graph));
-        LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_bwd_exec, graph, nullptr, nullptr, 0));
-        LLM_CUDA_CHECK(cudaGraphDestroy(graph));
-        m.zero_grads(train_stream);
-        LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
+            cudaGraph_t graph = nullptr;
+            LLM_CUDA_CHECK(cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeRelaxed));
+            m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, 0.0f, d_grad_scale, true, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaStreamEndCapture(train_stream, &graph));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_bwd_exec, graph, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphDestroy(graph));
+            m.zero_grads(train_stream);
+            LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
+        }
+        if (shard_has_sparse) {
+            m.zero_grads(train_stream);
+            m.layers_forward(d_tok, B, T, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, (size_t)N * cfg.hidden_size * sizeof(llm_t), train_stream));
+            m.layers_backward(d_tok, B, T, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
+
+            cudaGraph_t gf = nullptr;
+            LLM_CUDA_CHECK(cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeRelaxed));
+            m.layers_forward(d_tok, B, T, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaStreamEndCapture(train_stream, &gf));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_layers_exec, gf, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphDestroy(gf));
+
+            cudaGraph_t gb = nullptr;
+            LLM_CUDA_CHECK(cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeRelaxed));
+            m.layers_backward(d_tok, B, T, train_stream, d_doc, d_pos);
+            LLM_CUDA_CHECK(cudaStreamEndCapture(train_stream, &gb));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&bwd_layers_exec, gb, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphDestroy(gb));
+
+            m.zero_grads(train_stream);
+            LLM_CUDA_CHECK(cudaStreamSynchronize(train_stream));
+        }
     }
 
     int* seq_perm = (int*)malloc((size_t)shard.num_seqs * sizeof(int));
@@ -301,6 +383,7 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
         for (int a = 0; a < tc.grad_accum_steps; a++) {
             bool mine = ((a % world_size) == rank);
             size_t a_off = (size_t)loc_idx * N;
+            int n_act = 0;
             for (int b = 0; b < B; b++) {
                 if (cursor >= shard.num_seqs) {
                     cursor = 0;
@@ -317,10 +400,21 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
                     memcpy(h_pos + a_off + (size_t)b * T, shard.pos_ids + (size_t)sidx * shard.seq_len, T * sizeof(int));
                 }
                 for (int t = 0; t < T; t++) {
-                    if (st[t] >= 0 && sm[t] > 0.0f) total_valid += sm[t];
+                    if (st[t] >= 0 && sm[t] > 0.0f) {
+                        total_valid += sm[t];
+                        if (mine) {
+                            h_act_idx[a_off + n_act] = b * T + t;
+                            h_act_tgt[a_off + n_act] = st[t];
+                            h_act_msk[a_off + n_act] = sm[t];
+                            n_act++;
+                        }
+                    }
                 }
             }
-            if (mine) loc_idx++;
+            if (mine) {
+                h_act_cnt[loc_idx] = n_act;
+                loc_idx++;
+            }
         }
         *h_grad_scale = total_valid > 0.0 ? (float)(1.0 / total_valid) : 0.0f;
 
@@ -330,15 +424,37 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
 
         for (int a = 0; a < local_accum; a++) {
             size_t a_off = (size_t)a * N;
+            int n_act = h_act_cnt[a];
+            if (n_act == 0) continue; // zero active tokens -> zero loss & zero gradient!
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk + a_off, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, train_stream));
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_doc + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
             LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
-            if (fwd_bwd_exec) {
-                LLM_CUDA_CHECK(cudaGraphLaunch(fwd_bwd_exec, train_stream));
+
+            bool use_sparse = (fwd_layers_exec && !fwd_bwd_exec) ||
+                              ((n_act < (N * 85) / 100) && (fwd_layers_exec || !fwd_bwd_exec));
+            if (use_sparse) {
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + a_off, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, train_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + a_off, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, train_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + a_off, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, train_stream));
+                if (fwd_layers_exec) {
+                    LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, train_stream));
+                } else {
+                    m.layers_forward(d_tok, B, T, train_stream, d_doc, d_pos);
+                }
+                m.lm_head_ce_active(d_act_idx, d_act_tgt, d_act_msk, n_act, N, *h_grad_scale, nullptr, true, train_stream);
+                if (bwd_layers_exec) {
+                    LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, train_stream));
+                } else {
+                    m.layers_backward(d_tok, B, T, train_stream, d_doc, d_pos);
+                }
             } else {
-                m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, *h_grad_scale, nullptr, true, train_stream, d_doc, d_pos);
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tgt, h_tgt + a_off, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, train_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_msk, h_msk + a_off, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, train_stream));
+                if (fwd_bwd_exec) {
+                    LLM_CUDA_CHECK(cudaGraphLaunch(fwd_bwd_exec, train_stream));
+                } else {
+                    m.forward_backward_async(d_tok, d_tgt, d_msk, B, T, *h_grad_scale, nullptr, true, train_stream, d_doc, d_pos);
+                }
             }
         }
         LLM_CUDA_CHECK(cudaMemcpyAsync(h_loss_sum, m.loss_accum, sizeof(float), cudaMemcpyDeviceToHost, train_stream));
@@ -371,7 +487,8 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
                 fflush(stdout);
             }
             if (has_eval && tc.eval_interval > 0 && ((step + 1) % tc.eval_interval == 0 || step == tc.total_steps - 1)) {
-                double ev_loss = eval_sft_shard(m, eval_shard, B, T, d_tok, d_tgt, d_msk, d_doc, d_pos, train_stream);
+                double ev_loss = eval_sft_shard(m, eval_shard, B, T, d_tok, d_tgt, d_msk, d_doc, d_pos,
+                    d_act_idx, d_act_tgt, d_act_msk, train_stream);
                 printf("[EVAL] step=%4d/%d | eval_loss=%.4f\n", step + 1, tc.total_steps, ev_loss);
                 fflush(stdout);
             }
@@ -406,12 +523,17 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     }
 
     free(seq_perm);
+    free(h_act_cnt);
     if (fwd_bwd_exec) cudaGraphExecDestroy(fwd_bwd_exec);
+    if (fwd_layers_exec) cudaGraphExecDestroy(fwd_layers_exec);
+    if (bwd_layers_exec) cudaGraphExecDestroy(bwd_layers_exec);
     cudaStreamDestroy(train_stream);
     cudaFreeHost(h_tok); cudaFreeHost(h_tgt); cudaFreeHost(h_msk);
     cudaFreeHost(h_doc); cudaFreeHost(h_pos);
+    cudaFreeHost(h_act_idx); cudaFreeHost(h_act_tgt); cudaFreeHost(h_act_msk);
     cudaFreeHost(h_grad_scale); cudaFreeHost(h_loss_sum);
-    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk); cudaFree(d_doc); cudaFree(d_pos); cudaFree(d_grad_scale);
+    cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_msk); cudaFree(d_doc); cudaFree(d_pos);
+    cudaFree(d_act_idx); cudaFree(d_act_tgt); cudaFree(d_act_msk); cudaFree(d_grad_scale);
     opt.destroy();
     m.free_all();
     be.destroy();

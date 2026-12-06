@@ -67,7 +67,7 @@ static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LL
     m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
-    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled());
+    m.init_train(B, T, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(), tc.use_fp8 != 0, tc.keep_layers);
 
     LLMOptimizer opt;
     size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
@@ -134,8 +134,9 @@ static void run_bench(const char* model_path, const LLMTrainConfig& tc, const LL
     }
     LLM_CUDA_CHECK(cudaStreamSynchronize(bench_stream));
     double dt = (llm_wall_time() - t0) / iters;
-    printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d | cg=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
-        be.name, use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full"), lc.rank, tc.grad_checkpoint, tc.use_cudagraphs,
+    printf("[BENCH] backend=%s | mode=%s(r=%d) | ckpt=%d (keep=%d/%d) | cg=%d | B=%d T=%d | trainable=%.2fM | VRAM=%.2f GB | step=%.1f ms | tok/s=%.0f\n",
+        be.name, use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full"), lc.rank, (int)m.grad_checkpoint,
+        m.stored_layers, cfg.num_layers, tc.use_cudagraphs,
         B, T, (double)trainable / 1e6, used_gb, dt * 1000.0, (double)N / dt);
 
     if (bench_exec) cudaGraphExecDestroy(bench_exec);
@@ -218,6 +219,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--wd=", &v)) tc.weight_decay = (float)atof(v);
         else if (match_arg(argv[i], "--max-grad-norm=", &v)) tc.max_grad_norm = (float)atof(v);
         else if (match_arg(argv[i], "--grad-ckpt=", &v)) tc.grad_checkpoint = atoi(v);
+        else if (match_arg(argv[i], "--keep-layers=", &v)) tc.keep_layers = atoi(v);
         else if (match_arg(argv[i], "--cudagraphs=", &v)) tc.use_cudagraphs = atoi(v);
         else if (match_arg(argv[i], "--lora-rank=", &v)) lc.rank = atoi(v);
         else if (match_arg(argv[i], "--lora-alpha=", &v)) lc.alpha = (float)atof(v);

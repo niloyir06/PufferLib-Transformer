@@ -127,6 +127,7 @@ struct LLMTrainConfig {
     int   total_steps = 200;
     int   warmup_steps = 20;
     int   grad_checkpoint = 1;
+    int   keep_layers = -2;        // -2 = follow grad_checkpoint, -1 = auto-fit VRAM, 0..L = store first M layers
     int   use_muon = 0;
     int   qlora = 0;
     int   use_fp8 = 0;

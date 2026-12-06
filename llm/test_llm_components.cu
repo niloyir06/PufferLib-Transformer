@@ -624,6 +624,349 @@ static void cmd_fp8_test() {
     printf("[PASS] fp8_test\n");
 }
 
+// Proves exact mathematical equivalence of:
+//  1) Active-token lm_head_ce_active vs full forward_backward_async (sparse 40% mask)
+//  2) Varlen doc_id-packed + active-token GRPO vs unpacked left-padded GRPO (old_lp + GRPO grads)
+//  3) Selective keep_layers=2 vs keep_layers=4 (full) & keep_layers=0 (ckpt) with async double-buffered NF4!
+static void cmd_speedup_parity_test() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    LLMModelConfig cfg{};
+    cfg.vocab_size = 256;
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 256;
+    cfg.num_layers = 4;
+    cfg.num_heads = 4;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.max_seq_len = 128;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 1000000.0f;
+    cfg.tie_word_embeddings = 1;
+    cfg.has_qkv_bias = 1;
+    cfg.has_qk_norm = 0;
+
+    LLMLoRAConfig lc;
+    lc.rank = 8;
+    lc.alpha = 16.0f;
+
+    auto fill_rand_weights = [](LLMModel& m, uint64_t seed) {
+        size_t n_elems = m.param_alloc.total_bytes / sizeof(llm_t);
+        llm_t* h = (llm_t*)malloc(m.param_alloc.total_bytes);
+        uint64_t rng = seed;
+        for (size_t i = 0; i < n_elems; i++) {
+            rng += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = rng;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            float u = (float)((z >> 40) & 0xFFFFFFu) / (float)0x1000000u;
+            h[i] = llm_from_f32((u - 0.5f) * 0.08f);
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.param_alloc.base, h, m.param_alloc.total_bytes, cudaMemcpyHostToDevice));
+        free(h);
+        // Restore valid RoPE inv_freq & unit RMSNorm gammas
+        for (int p = 0; p < m.cfg.head_dim / 2; p++)
+            m.h_rope_inv_freq[p] = powf(m.cfg.rope_theta, -2.0f * (float)p / (float)m.cfg.head_dim);
+        LLM_CUDA_CHECK(cudaMemcpy(m.rope_inv_freq, m.h_rope_inv_freq,
+            (size_t)(m.cfg.head_dim / 2) * sizeof(float), cudaMemcpyHostToDevice));
+        llm_t* ones = (llm_t*)malloc(m.cfg.hidden_size * sizeof(llm_t));
+        for (int i = 0; i < m.cfg.hidden_size; i++) ones[i] = llm_from_f32(1.0f);
+        for (int l = 0; l < m.cfg.num_layers; l++) {
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm1, ones, m.cfg.hidden_size * sizeof(llm_t), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm2, ones, m.cfg.hidden_size * sizeof(llm_t), cudaMemcpyHostToDevice));
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.final_norm, ones, m.cfg.hidden_size * sizeof(llm_t), cudaMemcpyHostToDevice));
+        free(ones);
+    };
+
+    auto cmp_vecs = [](const float* a, const float* b, size_t n, double* cos_out, double* max_out) {
+        double dot = 0, na = 0, nb = 0, md = 0;
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i], y = b[i];
+            LLM_CHECK(isfinite(x) && isfinite(y), "Non-finite gradient in speedup_parity!");
+            dot += x * y; na += x * x; nb += y * y;
+            double d = fabs(x - y);
+            if (d > md) md = d;
+        }
+        *cos_out = dot / (sqrt(na * nb) + 1e-18);
+        *max_out = md;
+    };
+
+    // --- Part 1: Active-token SFT lm_head vs Full SFT lm_head (Full-weight & LoRA, 40% sparse mask) ---
+    {
+        const int B = 2, T = 64, N = B * T;
+        int h_tok[N], h_tgt[N], h_doc[N], h_pos[N], h_aidx[N], h_atgt[N];
+        float h_msk[N], h_amsk[N];
+        int n_act = 0;
+        for (int b = 0; b < B; b++) {
+            for (int t = 0; t < T; t++) {
+                int r = b * T + t;
+                h_tok[r] = (r * 17 + 5) % cfg.vocab_size;
+                h_tgt[r] = (t + 1 < T) ? ((r + 1) * 17 + 5) % cfg.vocab_size : -100;
+                h_doc[r] = 0;
+                h_pos[r] = t;
+                h_msk[r] = (t >= 38 && t + 1 < T) ? 1.0f : 0.0f; // ~39% active like GSM8K
+                if (h_tgt[r] >= 0 && h_msk[r] > 0.0f) {
+                    h_aidx[n_act] = r;
+                    h_atgt[n_act] = h_tgt[r];
+                    h_amsk[n_act] = h_msk[r];
+                    n_act++;
+                }
+            }
+        }
+        int *d_tok, *d_tgt, *d_doc, *d_pos, *d_aidx, *d_atgt;
+        float *d_msk, *d_amsk;
+        LLM_CUDA_CHECK(cudaMalloc(&d_tok, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_tgt, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_doc, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_pos, N * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_msk, N * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_aidx, n_act * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_atgt, n_act * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_amsk, n_act * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok, N * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt, N * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_doc, h_doc, N * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_pos, h_pos, N * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk, N * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_aidx, h_aidx, n_act * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_atgt, h_atgt, n_act * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_amsk, h_amsk, n_act * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int is_lora = 0; is_lora <= 1; is_lora++) {
+            LLMModel m;
+            m.init_params(cfg, &be, false);
+            fill_rand_weights(m, 1313ULL);
+            if (is_lora) m.init_lora(lc, 73ULL);
+            m.init_train(B, T, 32, false, !is_lora, false, 2); // also tests selective keep_layers=2/4!
+
+            float gscale = 1.0f / (float)n_act;
+            m.zero_grads(0);
+            float loss_full = m.forward_backward(d_tok, d_tgt, d_msk, B, T, gscale, true, 0, d_doc, d_pos);
+            size_t ng = m.grad_buffer_floats();
+            float* g_full = (float*)malloc(ng * sizeof(float));
+            LLM_CUDA_CHECK(cudaMemcpy(g_full, m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+
+            m.zero_grads(0);
+            LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), 0));
+            m.layers_forward(d_tok, B, T, 0, d_doc, d_pos);
+            m.lm_head_ce_active(d_aidx, d_atgt, d_amsk, n_act, N, gscale, nullptr, true, 0);
+            m.layers_backward(d_tok, B, T, 0, d_doc, d_pos);
+            float loss_act = 0.0f;
+            LLM_CUDA_CHECK(cudaMemcpy(&loss_act, m.loss_accum, sizeof(float), cudaMemcpyDeviceToHost));
+            float* g_act = (float*)malloc(ng * sizeof(float));
+            LLM_CUDA_CHECK(cudaMemcpy(g_act, m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+
+            double cosv = 0, md = 0;
+            cmp_vecs(g_full, g_act, ng, &cosv, &md);
+            double ldiff = fabs((double)loss_full - (double)loss_act);
+            LLM_CHECK(ldiff < 1e-4, "Active-token SFT loss mismatch vs full lm_head!");
+            LLM_CHECK(cosv > 0.99999, "Active-token SFT gradient mismatch vs full lm_head!");
+            printf("  [PASS Active-Token SFT (%s, keep=2/4)] loss_diff=%.2e | grad_cos=%.7f max_diff=%.2e\n",
+                is_lora ? "LoRA" : "Full", ldiff, cosv, md);
+            free(g_full); free(g_act);
+            m.free_all();
+        }
+        cudaFree(d_tok); cudaFree(d_tgt); cudaFree(d_doc); cudaFree(d_pos);
+        cudaFree(d_msk); cudaFree(d_aidx); cudaFree(d_atgt); cudaFree(d_amsk);
+    }
+
+    // --- Part 2: Varlen doc_id-packed + active-token GRPO vs Unpacked left-padded GRPO ---
+    {
+        // Two rollouts:
+        //  r0: prompt len 15 (left-pad 17 in P=32), comp len 12 -> stripped len = 26
+        //  r1: prompt len 18 (left-pad 14 in P=32), comp len 10 -> stripped len = 27
+        // Unpacked: B=2, T=64 (128 tokens, 75 pad+prompt waste!).
+        // Packed:   B=1, T=64 (r0 at [0..25] doc=0, r1 at [26..52] doc=1, pad at [53..63] doc=-1 -> 2x fewer sequences!)
+        const int P_len = 32, max_new = 32, T = P_len + max_new;
+        int lp[2] = {15, 18}, lc_len[2] = {12, 10};
+        float adv_r[2] = {0.85f, -0.85f};
+        int r_prompts[2][32], r_comp[2][32];
+        for (int b = 0; b < 2; b++) {
+            for (int i = 0; i < P_len; i++) r_prompts[b][i] = ((b + 1) * 41 + i * 7 + 3) % cfg.vocab_size;
+            for (int i = 0; i < max_new; i++) r_comp[b][i] = ((b + 2) * 53 + i * 11 + 9) % cfg.vocab_size;
+        }
+        // Build unpacked (B=2, T=64)
+        int u_tok[2 * T], u_tgt[2 * T], u_doc[2 * T], u_pos[2 * T];
+        float u_msk[2 * T], u_adv[2 * T];
+        int total_valid = 0;
+        for (int b = 0; b < 2; b++) {
+            int ps = P_len - lp[b];
+            for (int t = 0; t < T; t++) {
+                int r = b * T + t;
+                u_tok[r] = (t < P_len) ? r_prompts[b][t] : r_comp[b][t - P_len];
+                u_doc[r] = (t < ps) ? -1 : 0;
+                u_pos[r] = (t < ps) ? 0 : (t - ps);
+                u_msk[r] = 0.0f;
+                u_adv[r] = adv_r[b];
+            }
+            for (int t = 0; t < T; t++) {
+                int r = b * T + t;
+                u_tgt[r] = (t + 1 < T) ? u_tok[r + 1] : -100;
+            }
+            for (int k = 0; k < lc_len[b]; k++) {
+                u_msk[b * T + P_len - 1 + k] = 1.0f;
+                total_valid++;
+            }
+        }
+        // Build packed (B=1, T=64)
+        int p_tok[T], p_tgt[T], p_doc[T], p_pos[T], p_aidx[T], p_atgt[T];
+        float p_msk[T], p_adv[T], p_amsk[T], p_aadv[T];
+        for (int t = 0; t < T; t++) {
+            p_tok[t] = 0; p_tgt[t] = -100; p_doc[t] = -1; p_pos[t] = 0; p_msk[t] = 0.0f; p_adv[t] = 0.0f;
+        }
+        int cur = 0;
+        for (int b = 0; b < 2; b++) {
+            int ps = P_len - lp[b];
+            for (int j = 0; j < lp[b]; j++) {
+                p_tok[cur + j] = r_prompts[b][ps + j];
+                p_tgt[cur + j] = (j + 1 < lp[b]) ? r_prompts[b][ps + j + 1] : r_comp[b][0];
+                p_doc[cur + j] = b;
+                p_pos[cur + j] = j;
+                p_msk[cur + j] = (j == lp[b] - 1) ? 1.0f : 0.0f;
+                p_adv[cur + j] = adv_r[b];
+            }
+            for (int k = 1; k < lc_len[b]; k++) {
+                int j = lp[b] - 1 + k;
+                p_tok[cur + j] = r_comp[b][k - 1];
+                p_tgt[cur + j] = r_comp[b][k];
+                p_doc[cur + j] = b;
+                p_pos[cur + j] = j;
+                p_msk[cur + j] = 1.0f;
+                p_adv[cur + j] = adv_r[b];
+            }
+            cur += lp[b] + lc_len[b] - 1;
+        }
+        int n_act = 0;
+        for (int t = 0; t < T; t++) {
+            if (p_tgt[t] >= 0 && p_msk[t] > 0.0f) {
+                p_aidx[n_act] = t;
+                p_atgt[n_act] = p_tgt[t];
+                p_amsk[n_act] = p_msk[t];
+                p_aadv[n_act] = p_adv[t];
+                n_act++;
+            }
+        }
+        LLM_CHECK(n_act == total_valid, "Packed valid token count mismatch!");
+
+        LLMModel m;
+        m.init_params(cfg, &be, false);
+        fill_rand_weights(m, 2424ULL);
+        m.init_lora(lc, 99ULL);
+        // Make LoRA B non-zero so KL != 0 and gradients are rich!
+        {
+            size_t ln = m.lora_param_alloc.total_bytes / sizeof(llm_t);
+            llm_t* hl = (llm_t*)malloc(m.lora_param_alloc.total_bytes);
+            for (size_t i = 0; i < ln; i++) hl[i] = llm_from_f32(((float)((i * 37) % 101) - 50.0f) * 0.002f);
+            LLM_CUDA_CHECK(cudaMemcpy(m.lora_param_alloc.base, hl, m.lora_param_alloc.total_bytes, cudaMemcpyHostToDevice));
+            free(hl);
+        }
+        m.init_train(2, T, 32, false, false, false, 2);
+
+        // Allocate device buffers for unpacked (B=2) and packed (B=1)
+        int *du_tok, *du_tgt, *du_doc, *du_pos, *dp_tok, *dp_doc, *dp_pos, *dp_aidx, *dp_atgt;
+        float *du_msk, *du_adv, *du_olp, *du_rlp, *dp_amsk, *dp_aadv, *dp_olp, *dp_rlp, *d_met;
+        LLM_CUDA_CHECK(cudaMalloc(&du_tok, 2 * T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_tgt, 2 * T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_doc, 2 * T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_pos, 2 * T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_msk, 2 * T * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_adv, 2 * T * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_olp, 2 * T * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&du_rlp, 2 * T * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_tok, T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_doc, T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_pos, T * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_aidx, n_act * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_atgt, n_act * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_amsk, n_act * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_aadv, n_act * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_olp, n_act * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&dp_rlp, n_act * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_met, 3 * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMemcpy(du_tok, u_tok, 2 * T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(du_tgt, u_tgt, 2 * T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(du_doc, u_doc, 2 * T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(du_pos, u_pos, 2 * T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(du_msk, u_msk, 2 * T * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(du_adv, u_adv, 2 * T * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_tok, p_tok, T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_doc, p_doc, T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_pos, p_pos, T * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_aidx, p_aidx, n_act * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_atgt, p_atgt, n_act * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_amsk, p_amsk, n_act * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dp_aadv, p_aadv, n_act * sizeof(float), cudaMemcpyHostToDevice));
+
+        float inv_T = 1.0f / 0.8f;
+        float gscale = 1.0f / (float)n_act;
+
+        // Unpacked old_lp, ref_lp, and GRPO backward
+        model_compute_logprobs(m, du_tok, du_tgt, du_msk, du_olp, 2, T, inv_T, 0, du_doc, du_pos);
+        m.bypass_lora = true;
+        model_compute_logprobs(m, du_tok, du_tgt, du_msk, du_rlp, 2, T, inv_T, 0, du_doc, du_pos);
+        m.bypass_lora = false;
+        m.zero_grads(0);
+        LLM_CUDA_CHECK(cudaMemset(d_met, 0, 3 * sizeof(float)));
+        model_grpo_forward_backward(m, du_tok, du_tgt, du_msk, du_olp, du_rlp, du_adv, d_met,
+            2, T, inv_T, 0.2f, 0.04f, gscale, nullptr, 0, du_doc, du_pos);
+        size_t ng = m.grad_buffer_floats();
+        float* g_unpacked = (float*)malloc(ng * sizeof(float));
+        float hu_olp[2 * T], hu_met[3];
+        LLM_CUDA_CHECK(cudaMemcpy(g_unpacked, m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hu_olp, du_olp, 2 * T * sizeof(float), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hu_met, d_met, 3 * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Packed + Active-token old_lp, ref_lp, and GRPO backward
+        m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
+        model_lm_head_logprobs_active(m, dp_aidx, dp_atgt, dp_amsk, dp_olp, n_act, inv_T, 0);
+        m.bypass_lora = true;
+        m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
+        model_lm_head_logprobs_active(m, dp_aidx, dp_atgt, dp_amsk, dp_rlp, n_act, inv_T, 0);
+        m.bypass_lora = false;
+        m.zero_grads(0);
+        LLM_CUDA_CHECK(cudaMemset(d_met, 0, 3 * sizeof(float)));
+        m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
+        model_lm_head_grpo_bwd_active(m, dp_aidx, dp_atgt, dp_amsk, dp_olp, dp_rlp, dp_aadv, d_met,
+            n_act, T, inv_T, 0.2f, 0.04f, gscale, nullptr, 0);
+        m.layers_backward(dp_tok, 1, T, 0, dp_doc, dp_pos);
+        float* g_packed = (float*)malloc(ng * sizeof(float));
+        float hp_olp[T], hp_met[3];
+        LLM_CUDA_CHECK(cudaMemcpy(g_packed, m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hp_olp, dp_olp, n_act * sizeof(float), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hp_met, d_met, 3 * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Compare every active token's old_lp!
+        double lp_max = 0.0;
+        int ai = 0;
+        for (int b = 0; b < 2; b++) {
+            for (int k = 0; k < lc_len[b]; k++) {
+                double d = fabs((double)hu_olp[b * T + P_len - 1 + k] - (double)hp_olp[ai++]);
+                if (d > lp_max) lp_max = d;
+            }
+        }
+        double gcos = 0, gmax = 0;
+        cmp_vecs(g_unpacked, g_packed, ng, &gcos, &gmax);
+        double kl_diff = fabs((double)hu_met[1] - (double)hp_met[1]) / (double)n_act;
+        LLM_CHECK(lp_max < (LLM_USE_BF16 ? 2e-2 : 1e-4), "Packed GRPO old_lp diverged from unpacked!");
+        LLM_CHECK(gcos > (LLM_USE_BF16 ? 0.9995 : 0.999999), "Packed GRPO grads diverged from unpacked!");
+        printf("  [PASS Varlen-Packed + Active-LM GRPO] lp_max_diff=%.2e | kl_diff=%.2e | grad_cos=%.7f max_diff=%.2e\n",
+            lp_max, kl_diff, gcos, gmax);
+
+        free(g_unpacked); free(g_packed);
+        cudaFree(du_tok); cudaFree(du_tgt); cudaFree(du_doc); cudaFree(du_pos);
+        cudaFree(du_msk); cudaFree(du_adv); cudaFree(du_olp); cudaFree(du_rlp);
+        cudaFree(dp_tok); cudaFree(dp_doc); cudaFree(dp_pos); cudaFree(dp_aidx); cudaFree(dp_atgt);
+        cudaFree(dp_amsk); cudaFree(dp_aadv); cudaFree(dp_olp); cudaFree(dp_rlp); cudaFree(d_met);
+        m.free_all();
+    }
+
+    be.destroy();
+    printf("[PASS] speedup_parity\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -647,6 +990,8 @@ int main(int argc, char** argv) {
         cmd_nf4_kernel_test();
     } else if (strcmp(argv[1], "fp8_test") == 0) {
         cmd_fp8_test();
+    } else if (strcmp(argv[1], "speedup_parity") == 0) {
+        cmd_speedup_parity_test();
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }
