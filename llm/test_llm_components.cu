@@ -4,6 +4,7 @@
 #include "llm_sft.cu"
 #include "llm_generate.cu"
 #include "llm_grpo.cu"
+#include "llm_multiturn_grpo.cu"
 
 static void dump_f32_gpu(FILE* fp, const float* d_ptr, size_t elems) {
     float* h = (float*)malloc(elems * sizeof(float));
@@ -967,6 +968,139 @@ static void cmd_speedup_parity_test() {
     printf("[PASS] speedup_parity\n");
 }
 
+// Verify multi-turn variable-length KV-cache continuation (`generate_turn_batch`) against HF full-context greedy!
+static void cmd_mt_gen_parity(const char* model_path, const char* in_bin, const char* out_bin,
+        int max_T, int pf_max_T, int eos_id) {
+    LLMBackend be;
+    be.init("auto", 0, false);
+    LLMModelConfig cfg = LLMModel::read_header(model_path);
+    LLMModel m;
+    m.init_params(cfg, &be, false);
+    m.load_weights(model_path);
+
+    FILE* fp = fopen(in_bin, "rb");
+    LLM_CHECK(fp != nullptr, "failed to open mt_gen in_bin");
+    int B = 0, n_turns = 0, gen_per_turn = 0;
+    LLM_FREAD(&B, 4, 1, fp);
+    LLM_FREAD(&n_turns, 4, 1, fp);
+    LLM_FREAD(&gen_per_turn, 4, 1, fp);
+
+    // turn_user[t][b] = user tokens appended before turn t
+    std::vector<std::vector<std::vector<int>>> turn_user((size_t)n_turns, std::vector<std::vector<int>>((size_t)B));
+    for (int t = 0; t < n_turns; t++) {
+        for (int b = 0; b < B; b++) {
+            int n = 0;
+            LLM_FREAD(&n, 4, 1, fp);
+            turn_user[t][b].resize((size_t)n);
+            if (n > 0) LLM_FREAD(turn_user[t][b].data(), 4, (size_t)n, fp);
+        }
+    }
+    fclose(fp);
+
+    LLMGenerator gen;
+    gen.init(&m, B, max_T, pf_max_T, false);
+
+    std::vector<std::vector<int>> traj((size_t)B);
+    std::vector<int> kv_synced((size_t)B, 0);
+    std::vector<unsigned char> ep_done((size_t)B, 0);
+
+    FILE* out = fopen(out_bin, "wb");
+    LLM_CHECK(out != nullptr, "failed to open mt_gen out_bin");
+    for (int t = 0; t < n_turns; t++) {
+        for (int b = 0; b < B; b++) {
+            traj[b].insert(traj[b].end(), turn_user[t][b].begin(), turn_user[t][b].end());
+        }
+        std::vector<std::vector<int>> gen_toks;
+        gen.generate_turn_batch(traj, kv_synced, ep_done, B, gen_per_turn,
+            0.0f, 0ULL, eos_id, 0, 1.0f, gen_toks);
+        for (int b = 0; b < B; b++) {
+            int n = (int)gen_toks[b].size();
+            LLM_FWRITE(&n, 4, 1, out);
+            if (n > 0) LLM_FWRITE(gen_toks[b].data(), 4, (size_t)n, out);
+        }
+    }
+    fclose(out);
+    gen.free_all();
+    m.free_all();
+    be.destroy();
+}
+
+static void cmd_tok_parity(const char* tok_path, const char* cases_bin) {
+    LLMTokenizer tok;
+    tok.load(tok_path);
+    FILE* fp = fopen(cases_bin, "rb");
+    LLM_CHECK(fp != nullptr, "failed to open tok cases_bin");
+    int n_cases = 0;
+    LLM_FREAD(&n_cases, 4, 1, fp);
+    for (int c = 0; c < n_cases; c++) {
+        int slen = 0, nref = 0;
+        LLM_FREAD(&slen, 4, 1, fp);
+        std::string text((size_t)slen, '\0');
+        if (slen > 0) LLM_FREAD(&text[0], 1, (size_t)slen, fp);
+        LLM_FREAD(&nref, 4, 1, fp);
+        std::vector<int> ref((size_t)nref);
+        if (nref > 0) LLM_FREAD(ref.data(), 4, (size_t)nref, fp);
+        std::vector<int> got;
+        tok.encode(text, got, true);
+        LLM_CHECK(got == ref, "BPE encode mismatch vs HF AutoTokenizer!");
+        std::string dec = tok.decode(got.data(), (int)got.size(), false);
+        LLM_CHECK(dec == text, "BPE decode mismatch vs original UTF-8 text!");
+    }
+    fclose(fp);
+    printf("  [PASS C++ BPE Tokenizer Parity] %d/%d exact encode + decode cases vs HF AutoTokenizer!\n", n_cases, n_cases);
+}
+
+static void cmd_dungeon_golden(const char* in_bin, const char* out_bin) {
+    FILE* in = fopen(in_bin, "rb");
+    FILE* out = fopen(out_bin, "wb");
+    LLM_CHECK(in != nullptr && out != nullptr, "failed to open dungeon_golden files");
+    int32_t n_cases = 0;
+    LLM_FREAD(&n_cases, 4, 1, in);
+    LLM_FWRITE(&n_cases, 4, 1, out);
+    for (int c = 0; c < n_cases; c++) {
+        DgLevel lv{};
+        LLM_FREAD(&lv, sizeof(DgLevel), 1, in);
+        std::vector<std::string> rnames((size_t)lv.n_rooms);
+        for (int r = 0; r < lv.n_rooms; r++) {
+            int32_t sl = 0; LLM_FREAD(&sl, 4, 1, in);
+            rnames[r].resize((size_t)sl);
+            if (sl > 0) LLM_FREAD(&rnames[r][0], 1, (size_t)sl, in);
+        }
+        std::vector<int> ritems[DG_MAX_ROOMS];
+        for (int r = 0; r < lv.n_rooms; r++) {
+            int32_t cnt = 0; LLM_FREAD(&cnt, 4, 1, in);
+            ritems[r].resize((size_t)cnt);
+            if (cnt > 0) LLM_FREAD(ritems[r].data(), 4, (size_t)cnt, in);
+        }
+        int32_t hint_lvl = 1, n_acts = 0;
+        LLM_FREAD(&hint_lvl, 4, 1, in);
+        LLM_FREAD(&n_acts, 4, 1, in);
+
+        DgTextGame tg;
+        tg.reset(&lv, hint_lvl, &rnames, ritems);
+        auto ws = [&](const std::string& s) {
+            int32_t n = (int32_t)s.size();
+            LLM_FWRITE(&n, 4, 1, out);
+            if (n > 0) LLM_FWRITE(s.data(), 1, (size_t)n, out);
+        };
+        ws(tg.opening_text());
+        for (int a = 0; a < n_acts; a++) {
+            int32_t alen = 0; LLM_FREAD(&alen, 4, 1, in);
+            std::string act((size_t)alen, '\0');
+            if (alen > 0) LLM_FREAD(&act[0], 1, (size_t)alen, in);
+            ws(tg.step_line(act));
+        }
+        int32_t hpass = tg.hidden_pass() ? 1 : 0;
+        int32_t vpass = tg.visible_pass() ? 1 : 0;
+        int32_t done = tg.g.done ? 1 : 0;
+        LLM_FWRITE(&hpass, 4, 1, out);
+        LLM_FWRITE(&vpass, 4, 1, out);
+        LLM_FWRITE(&done, 4, 1, out);
+    }
+    fclose(in);
+    fclose(out);
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -992,6 +1126,15 @@ int main(int argc, char** argv) {
         cmd_fp8_test();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
+    } else if (strcmp(argv[1], "mt_gen_parity") == 0) {
+        LLM_CHECK(argc >= 8, "mt_gen_parity args");
+        cmd_mt_gen_parity(argv[2], argv[3], argv[4], atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
+    } else if (strcmp(argv[1], "tok_parity") == 0) {
+        LLM_CHECK(argc >= 4, "tok_parity args");
+        cmd_tok_parity(argv[2], argv[3]);
+    } else if (strcmp(argv[1], "dungeon_golden") == 0) {
+        LLM_CHECK(argc >= 4, "dungeon_golden args");
+        cmd_dungeon_golden(argv[2], argv[3]);
     } else {
         LLM_CHECK(false, "unknown subcommand");
     }

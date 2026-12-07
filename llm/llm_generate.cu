@@ -1,6 +1,7 @@
 #pragma once
 #include "llm_model.cu"
 #include <curand_kernel.h>
+#include <vector>
 
 // Phase 3: High-Speed Autoregressive Generation
 // - Parallel Prompt Prefill populating per-layer KV cache (L, 2, B, nkv, T_max, d)
@@ -60,8 +61,163 @@ __global__ void llm_kv_store_prefill_kernel(
     v_cache[dst] = V_src[idx];
 }
 
+// Multi-turn chunked KV-cache append: copies K_src, V_src (B, nkv, C, d) into per-seq slots
+// [start_pos[b] .. start_pos[b] + chunk_len[b] - 1] of layer l (stride T_max).
+__global__ void llm_kv_store_append_kernel(
+        llm_t* __restrict__ k_cache, llm_t* __restrict__ v_cache,
+        const llm_t* __restrict__ K_src, const llm_t* __restrict__ V_src,
+        const int* __restrict__ start_pos, const int* __restrict__ chunk_len,
+        int B, int nkv, int C, int T_max, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)B * nkv * C * d;
+    if (idx >= total) return;
+    int di = (int)(idx % d);
+    long r = idx / d;
+    int t = (int)(r % C);
+    r /= C;
+    int kvh = (int)(r % nkv);
+    int b = (int)(r / nkv);
+    int clen = chunk_len[b];
+    if (t >= clen) return;
+    int pos = start_pos[b] + t;
+    if (pos < 0 || pos >= T_max) return;
+    long dst = (((long)b * nkv + kvh) * T_max + pos) * d + di;
+    k_cache[dst] = K_src[idx];
+    v_cache[dst] = V_src[idx];
+}
+
+// Multi-turn chunked causal attention against full KV cache [0 .. start_pos[b] + t]!
+// Grid: B * nh * C blocks (128 threads = 4 warps/block); skips inactive t >= chunk_len[b].
+template <int D_ELEMS>
+__global__ void __launch_bounds__(128) llm_flash_prefill_append_kernel(
+        llm_t* __restrict__ out_flat,        // (B * C, nh * d)
+        const llm_t* __restrict__ Q_chunk,   // (B, nh, C, d)
+        const llm_t* __restrict__ k_cache,   // (B, nkv, T_max, d)
+        const llm_t* __restrict__ v_cache,   // (B, nkv, T_max, d)
+        const int* __restrict__ start_pos,   // (B,)
+        const int* __restrict__ chunk_len,   // (B,)
+        int B, int nh, int nkv, int C, int T_max, int d) {
+    constexpr int WARPS = 4;
+    __shared__ float s_m[WARPS];
+    __shared__ float s_l[WARPS];
+    __shared__ float s_acc[WARPS][128];
+
+    int blk = blockIdx.x;
+    int t = blk % C;
+    int bh = blk / C;
+    int b = bh / nh;
+    int h = bh % nh;
+    if (b >= B) return;
+    if (t >= chunk_len[b]) return;
+
+    int pos = start_pos[b] + t;
+    if (pos >= T_max) pos = T_max - 1;
+    int kvh = h / (nh / nkv);
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    const llm_t* q_ptr = Q_chunk + ((long)bh * C + t) * d;
+    const llm_t* k_bh = k_cache + ((long)b * nkv + kvh) * T_max * d;
+    const llm_t* v_bh = v_cache + ((long)b * nkv + kvh) * T_max * d;
+
+    float q_reg[D_ELEMS];
+    float acc[D_ELEMS];
+    #pragma unroll
+    for (int c = 0; c < D_ELEMS; c++) {
+        int di = lane + c * 32;
+        q_reg[c] = (di < d) ? llm_to_f32(q_ptr[di]) : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float scale_log2 = rsqrtf((float)d) * LLM_LOG2E;
+    float m = -1e30f;
+    float l = 0.0f;
+
+    for (int k = warp; k <= pos; k += WARPS) {
+        const llm_t* kp = k_bh + (long)k * d;
+        const llm_t* vp = v_bh + (long)k * d;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) {
+            int di = lane + c * 32;
+            if (di < d) dot += q_reg[c] * llm_to_f32(kp[di]);
+        }
+        dot = llm_warp_sum(dot) * scale_log2;
+
+        float m_new = fmaxf(m, dot);
+        float alpha = (m <= -1e29f) ? 0.0f : exp2f(m - m_new);
+        float p = exp2f(dot - m_new);
+        l = l * alpha + p;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) {
+            int di = lane + c * 32;
+            float vv = (di < d) ? llm_to_f32(vp[di]) : 0.0f;
+            acc[c] = acc[c] * alpha + p * vv;
+        }
+        m = m_new;
+    }
+
+    if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
+    #pragma unroll
+    for (int c = 0; c < D_ELEMS; c++) {
+        int di = lane + c * 32;
+        if (di < d) s_acc[warp][di] = acc[c];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_blk = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; w++) m_blk = fmaxf(m_blk, s_m[w]);
+        float l_blk = 0.0f;
+        float w_scale[WARPS];
+        #pragma unroll
+        for (int w = 0; w < WARPS; w++) {
+            w_scale[w] = (s_m[w] <= -1e29f) ? 0.0f : exp2f(s_m[w] - m_blk);
+            l_blk += s_l[w] * w_scale[w];
+        }
+        float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
+        llm_t* out_p = out_flat + ((long)b * C + t) * (nh * d) + (long)h * d;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) {
+            int di = lane + c * 32;
+            if (di < d) {
+                float v = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < WARPS; w++) v += s_acc[w][di] * w_scale[w];
+                out_p[di] = llm_from_f32(v * inv_l);
+            }
+        }
+    }
+}
+
+// Gather hidden state at per-batch index (chunk_len[b] - 1) from (B, C, H) -> (B, H).
+__global__ void llm_gather_varlen_last_kernel(llm_t* __restrict__ dst,
+        const llm_t* __restrict__ src, const int* __restrict__ chunk_len,
+        int B, int C, int H) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B * H) return;
+    int h = (int)(idx % H);
+    int b = (int)(idx / H);
+    int cl = chunk_len[b];
+    if (cl <= 0) return;
+    dst[idx] = src[((long)b * C + (cl - 1)) * H + h];
+}
+
+// Advance per-sequence KV positions for all non-finished sequences in multi-turn decode
+__global__ void llm_mt_decode_advance_kernel(int* __restrict__ pos_b,
+        const unsigned char* __restrict__ finished, DecodeStepState* st, int B, int max_T) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        st->step += 1;
+        for (int b = 0; b < B; b++) {
+            if (!finished[b] && pos_b[b] < max_T) pos_b[b] += 1;
+        }
+    }
+}
+
 // Single-token decode QKV prep: bias + optional QK-Norm(gamma) + split-half RoPE at effective position
 // `pos - prompt_starts[b]`, writing Q_cur (B, nh, d) and appending K/V into k_cache/v_cache at slot `pos`.
+// Supports per-batch dynamic position `pos_b_d[b]` for variable-length multi-turn rollouts!
 __global__ void llm_decode_qkv_append_kernel(
         llm_t* __restrict__ Q_cur,
         llm_t* __restrict__ k_cache, llm_t* __restrict__ v_cache,
@@ -69,14 +225,17 @@ __global__ void llm_decode_qkv_append_kernel(
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
         const float* __restrict__ rope_inv_freq, const int* __restrict__ prompt_starts,
         int B, int nh, int nkv, int T_max, int d,
-        float rms_eps, int pos_val, const int* pos_d = nullptr) {
-    int pos = pos_d ? pos_d[0] : pos_val;
+        float rms_eps, int pos_val, const int* pos_d = nullptr,
+        const int* pos_b_d = nullptr, const unsigned char* finished = nullptr) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp_id >= B * nh) return;
 
     int h = warp_id % nh;
     int b = warp_id / nh;
+    if (finished && finished[b]) return;
+    int pos = pos_b_d ? pos_b_d[b] : (pos_d ? pos_d[0] : pos_val);
+    if (pos < 0 || pos >= T_max) return;
     bool do_kv = (h < nkv);
 
     int q_dim = nh * d;
@@ -154,8 +313,9 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
         const llm_t* __restrict__ k_cache,   // (B, nkv, T_max, d)
         const llm_t* __restrict__ v_cache,   // (B, nkv, T_max, d)
         const int* __restrict__ prompt_starts, // (B,) optional left-pad offset
-        int B, int nh, int nkv, int T_max, int d, int pos_val, int S, const int* pos_d = nullptr) {
-    int pos = pos_d ? pos_d[0] : pos_val;
+        int B, int nh, int nkv, int T_max, int d, int pos_val, int S,
+        const int* pos_d = nullptr, const int* pos_b_d = nullptr,
+        const unsigned char* finished = nullptr) {
     constexpr int WARPS = 4;
     __shared__ float s_m[WARPS];
     __shared__ float s_l[WARPS];
@@ -166,6 +326,15 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
     int b = bh / nh;
     int h = bh % nh;
     int kvh = h / (nh / nkv);
+
+    int pos = pos_b_d ? pos_b_d[b] : (pos_d ? pos_d[0] : pos_val);
+    if ((finished && finished[b]) || pos < 0 || pos >= T_max) {
+        if (S > 1 && threadIdx.x == 0) {
+            part_ml[((long)bh * S + split_id) * 2 + 0] = -1e30f;
+            part_ml[((long)bh * S + split_id) * 2 + 1] = 0.0f;
+        }
+        return;
+    }
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -648,6 +817,8 @@ struct LLMGenerator {
     int*   d_prompt = nullptr;       // (max_B * pf_max_T,)
     int*   d_cur = nullptr;          // (max_B,)
     int*   d_pstarts = nullptr;      // (max_B,)
+    int*   d_pos_b = nullptr;        // (max_B,) per-seq KV position for multi-turn rollouts
+    int*   d_chunk_len = nullptr;    // (max_B,) per-seq append chunk length for multi-turn prefill
     int*   d_out_tokens = nullptr;   // (max_B * max_T,)
     float* d_out_lp = nullptr;       // (max_B * max_T,)
     unsigned char* d_finished = nullptr; // (max_B,)
@@ -720,6 +891,8 @@ struct LLMGenerator {
         alloc.reg(&d_prompt, N_pf);
         alloc.reg(&d_cur, (size_t)max_B);
         alloc.reg(&d_pstarts, (size_t)max_B);
+        alloc.reg(&d_pos_b, (size_t)max_B);
+        alloc.reg(&d_chunk_len, (size_t)max_B);
         alloc.reg(&d_out_tokens, (size_t)max_B * max_T);
         alloc.reg(&d_out_lp, (size_t)max_B * max_T);
         alloc.reg(&d_finished, (size_t)max_B);
@@ -826,9 +999,10 @@ struct LLMGenerator {
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
-    // Single-token decode step at position `pos` (or dynamic `*pos_d` inside CUDA Graph!).
+    // Single-token decode step at position `pos` (or dynamic `*pos_d` / per-seq `pos_b_d`!).
     void decode_step(const int* cur_tokens_d, int B, int pos, cudaStream_t stream,
-            const int* prompt_starts_d = nullptr, const int* pos_d = nullptr) {
+            const int* prompt_starts_d = nullptr, const int* pos_d = nullptr,
+            const int* pos_b_d = nullptr, const unsigned char* finished_d = nullptr) {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
@@ -837,7 +1011,7 @@ struct LLMGenerator {
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
 
         int S = 1;
-        int ref_pos = pos_d ? max_T : pos;
+        int ref_pos = (pos_d || pos_b_d) ? max_T : pos;
         if (B * nh < 2 * m->be->sm_count && ref_pos >= 32) S = 4;
         if (B * nh < m->be->sm_count && ref_pos >= 256) S = 8;
         if (S > max_splits) S = max_splits;
@@ -856,14 +1030,17 @@ struct LLMGenerator {
             }
             llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
                 Q_cur, k_layer, v_layer, qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps, pos, pos_d);
+                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps,
+                pos, pos_d, pos_b_d, finished_d);
 
             if (d <= 64) {
                 llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S, pos_d);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
+                    B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
             } else {
                 llm_flash_decode_kernel<4><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d, B, nh, nkv, max_T, d, pos, S, pos_d);
+                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
+                    B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
             }
             if (S > 1) {
                 llm_flash_decode_merge_kernel<<<B * nh, d, 0, stream>>>(
@@ -886,6 +1063,191 @@ struct LLMGenerator {
 
         launch_llm_rmsnorm_fwd(h_last, nullptr, x_cur, m->final_norm, B, H, c.rms_norm_eps, stream);
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
+    }
+
+    // Multi-turn chunked KV-cache append: feeds `h_toks_padded` (B, C) into kv_cache[b] starting at
+    // `h_start_pos[b]` (length `h_chunk_len[b]`), saving each active sequence's last-token hidden state in `tmp_h`!
+    void prefill_append_chunk(const int* h_toks_padded, const int* h_start_pos, const int* h_chunk_len,
+            int B, int C, cudaStream_t stream) {
+        LLM_CHECK(B <= max_B && C > 0 && C <= pf_max_T, "prefill_append_chunk exceeds max_B / pf_max_T");
+        const auto& c = m->cfg;
+        int L = c.num_layers, H = c.hidden_size;
+        int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
+        int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
+        int N = B * C;
+        size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
+        bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+
+        std::vector<int> h_pos_ids((size_t)N, 0);
+        for (int b = 0; b < B; b++) {
+            int sp = h_start_pos[b], cl = h_chunk_len[b];
+            for (int t = 0; t < cl; t++) h_pos_ids[(size_t)b * C + t] = sp + t;
+        }
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_prompt, h_toks_padded, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(pf_pos_ids, h_pos_ids.data(), (size_t)N * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos_b, h_start_pos, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_chunk_len, h_chunk_len, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+        llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
+            pf_x, m->embed, d_prompt, N, H);
+
+        for (int l = 0; l < L; l++) {
+            const LLMLayerWeights& w = m->layers[l];
+            llm_t* k_layer = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
+            llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
+
+            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream);
+            m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream);
+            if (do_lora) {
+                m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_dim, kv_dim, stream);
+            }
+            llm_qkv_prep_fwd_kernel<<<(B * nh * C + 7) / 8, 256, 0, stream>>>(
+                pf_Q, pf_K, pf_V, nullptr, nullptr, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
+                m->rope_inv_freq, pf_pos_ids, B, C, nh, nkv, d, c.rms_norm_eps, 0);
+            llm_kv_store_append_kernel<<<llm_grid((long)B * nkv * C * d), LLM_BLOCK_SIZE, 0, stream>>>(
+                k_layer, v_layer, pf_K, pf_V, d_pos_b, d_chunk_len, B, nkv, C, max_T, d);
+
+            if (d <= 64) {
+                llm_flash_prefill_append_kernel<2><<<B * nh * C, 128, 0, stream>>>(
+                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_chunk_len, B, nh, nkv, C, max_T, d);
+            } else {
+                llm_flash_prefill_append_kernel<4><<<B * nh * C, 128, 0, stream>>>(
+                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_chunk_len, B, nh, nkv, C, max_T, d);
+            }
+
+            m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream);
+            if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
+            launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream);
+
+            m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream);
+            if (do_lora) {
+                m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N, H, F, stream);
+            }
+            llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
+            m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream);
+            if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
+            llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N * H);
+        }
+
+        // Persist last-token hidden state per sequence (cl == 0 leaves previous chunk's tmp_h[b] intact!)
+        llm_gather_varlen_last_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(
+            tmp_h, pf_x, d_chunk_len, B, C, H);
+    }
+
+    // Sync any unsynced tokens in `traj_toks[b][kv_synced[b]..end]` into KV cache (chunked in <= pf_max_T!)
+    // and generate up to `max_turn_tokens` for every active sequence!
+    // Appends generated tokens directly to `traj_toks[b]` and `out_turn_toks[b]`, updating `kv_synced[b]`.
+    void generate_turn_batch(
+            std::vector<std::vector<int>>& traj_toks,
+            std::vector<int>& kv_synced,
+            const std::vector<unsigned char>& ep_done,
+            int B, int max_turn_tokens,
+            float temperature, uint64_t seed, int eos_token_id,
+            int top_k, float top_p,
+            std::vector<std::vector<int>>& out_turn_toks) {
+        LLM_CHECK(B <= max_B && max_turn_tokens > 0, "invalid generate_turn_batch args");
+        out_turn_toks.assign((size_t)B, {});
+
+        // 1. Chunked KV-cache sync for all unsynced tokens of active episodes
+        bool did_sync = false;
+        while (true) {
+            int max_rem = 0;
+            for (int b = 0; b < B; b++) {
+                if (ep_done[b]) continue;
+                int lim = ((int)traj_toks[b].size() < max_T) ? (int)traj_toks[b].size() : max_T;
+                int rem = lim - kv_synced[b];
+                if (rem > max_rem) max_rem = rem;
+            }
+            if (max_rem == 0) break;
+            did_sync = true;
+            int C = (max_rem <= pf_max_T) ? max_rem : pf_max_T;
+            std::vector<int> h_pad((size_t)B * C, 0);
+            std::vector<int> h_sp((size_t)B, 0);
+            std::vector<int> h_cl((size_t)B, 0);
+            for (int b = 0; b < B; b++) {
+                if (ep_done[b]) continue;
+                int lim = ((int)traj_toks[b].size() < max_T) ? (int)traj_toks[b].size() : max_T;
+                int rem = lim - kv_synced[b];
+                int take = (rem <= C) ? rem : C;
+                h_sp[b] = kv_synced[b];
+                h_cl[b] = take;
+                for (int t = 0; t < take; t++) h_pad[(size_t)b * C + t] = traj_toks[b][(size_t)(kv_synced[b] + t)];
+            }
+            prefill_append_chunk(h_pad.data(), h_sp.data(), h_cl.data(), B, C, gen_stream);
+            for (int b = 0; b < B; b++) kv_synced[b] += h_cl[b];
+        }
+        if (did_sync) {
+            const auto& c = m->cfg;
+            launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, c.hidden_size, c.rms_norm_eps, gen_stream);
+            m->be->linear_fwd(h_last, m->lm_head, logits, B, c.vocab_size, c.hidden_size, gen_stream);
+        }
+
+        // 2. Initialize per-turn finished flags & per-sequence KV positions
+        std::vector<unsigned char> h_fin((size_t)B, 0);
+        int init_done = 0;
+        for (int b = 0; b < B; b++) {
+            if (ep_done[b] || kv_synced[b] >= max_T) {
+                h_fin[b] = 1;
+                init_done++;
+            }
+        }
+        if (init_done >= B) {
+            LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+            return;
+        }
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_finished, h_fin.data(), (size_t)B, cudaMemcpyHostToDevice, gen_stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos_b, kv_synced.data(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+
+        DecodeStepState h_st{};
+        h_st.pos = 0;
+        h_st.step = 0;
+        h_st.done_count = init_done;
+        h_st.seed = seed;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_state, &h_st, sizeof(DecodeStepState), cudaMemcpyHostToDevice, gen_stream));
+
+        // Sample step 0 from logits produced by prefill_append_chunk
+        llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+            d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
+            logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+            seed, &d_state->seed, 0, &d_state->step, max_turn_tokens, eos_token_id);
+
+        int h_step1 = 1;
+        LLM_CUDA_CHECK(cudaMemcpyAsync(&d_state->step, &h_step1, sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+
+        int executed_steps = max_turn_tokens;
+        for (int step = 1; step < max_turn_tokens; step++) {
+            if (step == 1 || (step & 3) == 0) {
+                int h_done = 0;
+                LLM_CUDA_CHECK(cudaMemcpyAsync(&h_done, &d_state->done_count, sizeof(int), cudaMemcpyDeviceToHost, gen_stream));
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+                if (h_done >= B) {
+                    executed_steps = step;
+                    break;
+                }
+            }
+            decode_step(d_cur, B, 0, gen_stream, nullptr, nullptr, d_pos_b, d_finished);
+            llm_mt_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_pos_b, d_finished, d_state, B, max_T);
+            llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+                d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
+                logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+                seed, nullptr, step, nullptr, max_turn_tokens, eos_token_id);
+        }
+        LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+
+        std::vector<int> h_out((size_t)B * max_turn_tokens);
+        LLM_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out_tokens, (size_t)B * max_turn_tokens * sizeof(int), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(kv_synced.data(), d_pos_b, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost));
+
+        for (int b = 0; b < B; b++) {
+            if (h_fin[b]) continue;
+            for (int s = 0; s < executed_steps; s++) {
+                if ((int)traj_toks[b].size() >= max_T) break;
+                int tid = h_out[(size_t)b * max_turn_tokens + s];
+                out_turn_toks[b].push_back(tid);
+                traj_toks[b].push_back(tid);
+                if (eos_token_id >= 0 && tid == eos_token_id) break;
+            }
+        }
     }
 
     // Generate up to `max_new` tokens for a batch of prompts (B, P_len) on host.

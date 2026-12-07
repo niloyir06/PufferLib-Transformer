@@ -4,6 +4,7 @@
 #include "llm_sft.cu"
 #include "llm_generate.cu"
 #include "llm_grpo.cu"
+#include "llm_multiturn_grpo.cu"
 
 static void run_generate_cli(const char* model_path, const char* tokens_csv,
         int B, int max_new, float temp, int top_k, float top_p, uint64_t seed,
@@ -185,6 +186,8 @@ int main(int argc, char** argv) {
     LLMTrainConfig tc;
     LLMLoRAConfig lc;
     GRPOConfig gc;
+    MultiTurnConfig mc;
+    bool seq_explicit = false;
 
     for (int i = 2; i < argc; i++) {
         const char* v = nullptr;
@@ -206,7 +209,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--kl-coef=", &v)) gc.kl_coef = (float)atof(v);
         else if (match_arg(argv[i], "--clip-eps=", &v)) gc.clip_eps = (float)atof(v);
         else if (match_arg(argv[i], "--batch=", &v)) { tc.micro_batch_size = atoi(v); gc.train_micro_batch = atoi(v); }
-        else if (match_arg(argv[i], "--seq=", &v)) tc.seq_len = atoi(v);
+        else if (match_arg(argv[i], "--seq=", &v)) { tc.seq_len = atoi(v); seq_explicit = true; }
         else if (match_arg(argv[i], "--accum=", &v)) tc.grad_accum_steps = atoi(v);
         else if (match_arg(argv[i], "--steps=", &v)) tc.total_steps = atoi(v);
         else if (match_arg(argv[i], "--warmup=", &v)) tc.warmup_steps = atoi(v);
@@ -231,6 +234,17 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--muon-lr=", &v)) tc.muon_lr = (float)atof(v);
         else if (match_arg(argv[i], "--ce-chunk=", &v)) tc.ce_chunk_tokens = atoi(v);
         else if (match_arg(argv[i], "--backend=", &v)) snprintf(tc.backend, sizeof(tc.backend), "%s", v);
+        else if (match_arg(argv[i], "--env=", &v)) snprintf(mc.env_name, sizeof(mc.env_name), "%s", v);
+        else if (match_arg(argv[i], "--tokenizer=", &v)) snprintf(mc.tokenizer_path, sizeof(mc.tokenizer_path), "%s", v);
+        else if (match_arg(argv[i], "--curriculum=", &v)) snprintf(mc.curriculum_path, sizeof(mc.curriculum_path), "%s", v);
+        else if (match_arg(argv[i], "--rollout-batch=", &v)) mc.rollout_batch = atoi(v);
+        else if (match_arg(argv[i], "--max-turn-tokens=", &v)) mc.max_turn_tokens = atoi(v);
+        else if (match_arg(argv[i], "--max-turns=", &v)) mc.max_turns = atoi(v);
+        else if (match_arg(argv[i], "--reward-mode=", &v)) mc.reward_mode = atoi(v);
+        else if (match_arg(argv[i], "--hint-level=", &v)) mc.hint_level = atoi(v);
+        else if (match_arg(argv[i], "--thinking=", &v)) mc.thinking = atoi(v);
+        else if (match_arg(argv[i], "--death-penalty=", &v)) mc.death_penalty = (float)atof(v);
+        else if (match_arg(argv[i], "--step-cost=", &v)) mc.step_cost = (float)atof(v);
         else {
             fprintf(stderr, "Unknown arg: %s\n", argv[i]);
             return 1;
@@ -249,13 +263,25 @@ int main(int argc, char** argv) {
             (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
     } else if (strcmp(mode, "grpo") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
-        run_grpo(model_path, data_path, out_path, tc, lc, gc, resume_path, ckpt_out_path);
+        if (strcmp(mc.env_name, "dungeon") == 0) {
+            if (!seq_explicit) tc.seq_len = 4096;
+            run_grpo_multiturn(model_path, data_path, out_path, tc, lc, gc, mc, resume_path, ckpt_out_path);
+        } else if (strcmp(mc.env_name, "gsm8k") == 0) {
+            run_grpo(model_path, data_path, out_path, tc, lc, gc, resume_path, ckpt_out_path);
+        } else {
+            fprintf(stderr, "Unknown --env=%s (expected gsm8k|dungeon)\n", mc.env_name);
+            return 1;
+        }
     } else if (strcmp(mode, "eval_gsm8k") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
         run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit,
             tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
+    } else if (strcmp(mode, "eval_dungeon") == 0) {
+        LLM_CHECK(model_path[0] && data_path[0], "eval_dungeon requires --model and --data");
+        if (!seq_explicit) tc.seq_len = 4096;
+        run_eval_dungeon(model_path, data_path, tc, mc, eval_limit, temp, top_k, top_p);
     } else {
-        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k)\n", mode);
+        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k|eval_dungeon)\n", mode);
         return 1;
     }
     return 0;
