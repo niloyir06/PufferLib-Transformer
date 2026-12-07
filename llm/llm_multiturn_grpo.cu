@@ -35,7 +35,7 @@ struct MultiTurnConfig {
     int  max_turns = 0;              // 0 = use level's exact max_steps
     int  reward_mode = 0;            // 0 = true solve only (dg_hidden_pass), 1 = visible_pass
     int  hint_level = 1;             // 0, 1, 2 (default 1 = themes/dungeon_default.yaml)
-    int  thinking = 0;               // 0 = Qwen3 no-thinking (<think>\n\n</think>\n), 1 = allow thinking
+    int  thinking = 0;               // 0 = Qwen3 no-thinking (<think>\n\n</think>\n\n), 1 = allow thinking
     float death_penalty = 0.0f;
     float step_cost = 0.0f;
 };
@@ -90,6 +90,15 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
 
     int sample_curriculum_level(unsigned int* rng) {
         return cu_sample(&cu, rng);
+    }
+
+    // Report a finished game to the curriculum (as the RL env's dg_add_log does), so that
+    // steps= and solve= stages advance. Returns the curriculum stage after recording.
+    CuPending cu_pend{};
+    int record_episode(const MultiTurnTrajectory& tr) {
+        if (!use_curriculum) return -1;
+        cu_episode(&cu, &cu_pend, &levels.levels[tr.level_index], tr.true_solve, tr.steps);
+        return cu.stage;
     }
 
     void reset_batch(const int* task_indices, int K) override {
@@ -161,9 +170,10 @@ static void rollout_multiturn_wave(
     out_trajs.assign((size_t)K, MultiTurnTrajectory{});
 
     // Qwen3 chat template: when thinking is OFF and tokenizer has <think>/</think>, prefill empty think block!
+    // Must match HF apply_chat_template(enable_thinking=False) exactly: "</think>" is followed by TWO newlines.
     bool use_empty_think = (!thinking_on && tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
     std::string asst_prefix = use_empty_think
-        ? "<|im_start|>assistant\n<think>\n\n</think>\n"
+        ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         : "<|im_start|>assistant\n";
     int im_end_id = (tok.hdr.im_end_id >= 0) ? tok.hdr.im_end_id : tok.hdr.eos_id;
 
@@ -463,6 +473,15 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         }
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
+
+        if (env.use_curriculum) {
+            int stage_before = env.cu.stage;
+            for (int b = 0; b < B_ro; b++) env.record_episode(trajs[(size_t)b]);
+            if (env.cu.stage != stage_before) {
+                printf("[MT-GRPO] curriculum: stage %d/%d from step %d (%.0f game steps so far)\n",
+                    env.cu.stage + 1, env.cu.n_stages, step + 2, env.cu.steps);
+            }
+        }
 
         // 3. Compute group-normalized advantages & aggregate Dungeon diagnostics
         std::vector<float> ro_adv((size_t)B_ro, 0.0f);
