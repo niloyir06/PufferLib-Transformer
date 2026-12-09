@@ -86,108 +86,297 @@ __global__ void llm_kv_store_append_kernel(
     v_cache[dst] = V_src[idx];
 }
 
-// Multi-turn chunked causal attention against full KV cache [0 .. start_pos[b] + t]!
-// Grid: B * nh * C blocks (128 threads = 4 warps/block); skips inactive t >= chunk_len[b].
-template <int D_ELEMS>
-__global__ void __launch_bounds__(128) llm_flash_prefill_append_kernel(
-        llm_t* __restrict__ out_flat,        // (B * C, nh * d)
-        const llm_t* __restrict__ Q_chunk,   // (B, nh, C, d)
-        const llm_t* __restrict__ k_cache,   // (B, nkv, T_max, d)
-        const llm_t* __restrict__ v_cache,   // (B, nkv, T_max, d)
-        const int* __restrict__ start_pos,   // (B,)
-        const int* __restrict__ chunk_len,   // (B,)
-        int B, int nh, int nkv, int C, int T_max, int d) {
-    constexpr int WARPS = 4;
-    __shared__ float s_m[WARPS];
-    __shared__ float s_l[WARPS];
-    __shared__ float s_acc[WARPS][128];
+// Fused Ragged-Varlen QKV prep + direct KV-cache append: processes ONLY the `N_tot` real tokens!
+// Applies bias + optional QK-Norm + split-half RoPE at `tok_pos[i]`, writes Q (N_tot, nh, d),
+// and directly appends K/V into k_cache/v_cache[tok_slot[i], kvh, tok_pos[i], d] (0 pf_K/pf_V round-trip!).
+__global__ void llm_qkv_prep_varlen_append_kernel(
+        llm_t* __restrict__ Q_var,           // (N_tot, nh, d)
+        llm_t* __restrict__ k_cache,         // (max_B, nkv, T_max, d)
+        llm_t* __restrict__ v_cache,         // (max_B, nkv, T_max, d)
+        const llm_t* __restrict__ qkv,       // (N_tot, qkv_dim)
+        const llm_t* __restrict__ b_qkv,
+        const llm_t* __restrict__ q_norm_w,
+        const llm_t* __restrict__ k_norm_w,
+        const float* __restrict__ rope_inv_freq,
+        const int* __restrict__ tok_slot,    // (N_tot,) slot index in [0..max_B-1]
+        const int* __restrict__ tok_pos,     // (N_tot,) position in [0..T_max-1]
+        int N_tot, int nh, int nkv, int T_max, int d, float rms_eps) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= N_tot * nh) return;
 
+    int h = warp_id % nh;
+    int i = warp_id / nh;
+    int slot = tok_slot[i];
+    int pos = tok_pos[i];
+    bool do_kv = (h < nkv) && (pos >= 0 && pos < T_max);
+
+    int q_dim = nh * d;
+    int kv_dim = nkv * d;
+    int qkv_dim = q_dim + 2 * kv_dim;
+    int half = d >> 1;
+
+    const llm_t* q_src = qkv + (long)i * qkv_dim + (long)h * d;
+    const llm_t* k_src = qkv + (long)i * qkv_dim + q_dim + (long)h * d;
+    const llm_t* v_src = k_src + kv_dim;
+    const llm_t* bq = b_qkv ? (b_qkv + (long)h * d) : nullptr;
+    const llm_t* bk = b_qkv ? (b_qkv + q_dim + (long)h * d) : nullptr;
+    const llm_t* bv = b_qkv ? (b_qkv + q_dim + kv_dim + (long)h * d) : nullptr;
+
+    llm_t* q_dst = Q_var + ((long)i * nh + h) * d;
+    llm_t* k_dst = do_kv ? (k_cache + (((long)slot * nkv + h) * T_max + pos) * d) : nullptr;
+    llm_t* v_dst = do_kv ? (v_cache + (((long)slot * nkv + h) * T_max + pos) * d) : nullptr;
+
+    float rq = 1.0f, rk = 1.0f;
+    if (q_norm_w != nullptr) {
+        float ss_q = 0.0f, ss_k = 0.0f;
+        for (int j = lane; j < d; j += 32) {
+            float qv = llm_to_f32(q_src[j]) + (bq ? llm_to_f32(bq[j]) : 0.0f);
+            ss_q += qv * qv;
+            if (do_kv) {
+                float kv = llm_to_f32(k_src[j]) + (bk ? llm_to_f32(bk[j]) : 0.0f);
+                ss_k += kv * kv;
+            }
+        }
+        rq = rsqrtf(llm_warp_sum(ss_q) / (float)d + rms_eps);
+        if (do_kv) rk = rsqrtf(llm_warp_sum(ss_k) / (float)d + rms_eps);
+    }
+
+    float pos_f = (float)pos;
+    for (int p = lane; p < half; p += 32) {
+        float ang = pos_f * rope_inv_freq[p];
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+
+        float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
+        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
+        if (q_norm_w != nullptr) {
+            q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
+            q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + half]);
+        }
+        q_dst[p]        = llm_from_f32(q0 * cs - q1 * sn);
+        q_dst[p + half] = llm_from_f32(q1 * cs + q0 * sn);
+
+        if (do_kv) {
+            float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
+            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
+            if (k_norm_w != nullptr) {
+                k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
+                k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + half]);
+            }
+            k_dst[p]        = llm_from_f32(k0 * cs - k1 * sn);
+            k_dst[p + half] = llm_from_f32(k1 * cs + k0 * sn);
+
+            v_dst[p]        = llm_from_f32(llm_to_f32(v_src[p]) + (bv ? llm_to_f32(bv[p]) : 0.0f));
+            v_dst[p + half] = llm_from_f32(llm_to_f32(v_src[p + half]) + (bv ? llm_to_f32(bv[p + half]) : 0.0f));
+        }
+    }
+}
+
+// Tiled Shared-Memory Ragged-Varlen Causal Attention against full KV cache [0..start_pos[b]+t]!
+// Reads Q from ragged (N_tot, nh, d) via slot_off[b] and writes out_flat (N_tot, nh*d).
+// Each block handles BQ=8 consecutive query tokens (256 threads) sharing BK=16 K/V tiles in smem!
+template <int D_ELEMS>
+__global__ void __launch_bounds__(256) llm_flash_prefill_append_varlen_kernel(
+        llm_t* __restrict__ out_flat,        // (N_tot, nh * d)
+        const llm_t* __restrict__ Q_var,     // (N_tot, nh, d)
+        const llm_t* __restrict__ k_cache,   // (max_B, nkv, T_max, d) shifted by slot_offset
+        const llm_t* __restrict__ v_cache,   // (max_B, nkv, T_max, d) shifted by slot_offset
+        const int* __restrict__ start_pos,   // (B,)
+        const int* __restrict__ slot_off,    // (B,) starting token index in [0..N_tot-1]
+        const int* __restrict__ slot_len,    // (B,) real token count for slot b
+        int B, int nh, int nkv, int max_cl, int T_max, int d) {
+    constexpr int BQ = 8;
+    constexpr int BK = 16;
+    __shared__ llm_t s_K[BK][128];
+    __shared__ llm_t s_V[BK][128];
+
+    int num_qt = (max_cl + BQ - 1) / BQ;
     int blk = blockIdx.x;
-    int t = blk % C;
-    int bh = blk / C;
+    int qt = blk % num_qt;
+    int bh = blk / num_qt;
     int b = bh / nh;
     int h = bh % nh;
     if (b >= B) return;
-    if (t >= chunk_len[b]) return;
 
-    int pos = start_pos[b] + t;
-    if (pos >= T_max) pos = T_max - 1;
-    int kvh = h / (nh / nkv);
+    int clen = slot_len[b];
+    int t_base = qt * BQ;
+    if (t_base >= clen) return; // block-uniform early exit
+
+    int off_b = slot_off[b];
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
+    int t = t_base + warp;
+    bool active_q = (t < clen); // warp-uniform!
 
-    const llm_t* q_ptr = Q_chunk + ((long)bh * C + t) * d;
+    int sp = start_pos[b];
+    int max_t_blk = t_base + BQ - 1;
+    if (max_t_blk >= clen) max_t_blk = clen - 1;
+    int max_pos = sp + max_t_blk;
+    if (max_pos >= T_max) max_pos = T_max - 1;
+
+    int my_pos = sp + t;
+    if (my_pos >= T_max) my_pos = T_max - 1;
+
+    int kvh = h / (nh / nkv);
     const llm_t* k_bh = k_cache + ((long)b * nkv + kvh) * T_max * d;
     const llm_t* v_bh = v_cache + ((long)b * nkv + kvh) * T_max * d;
 
     float q_reg[D_ELEMS];
     float acc[D_ELEMS];
-    #pragma unroll
-    for (int c = 0; c < D_ELEMS; c++) {
-        int di = lane + c * 32;
-        q_reg[c] = (di < d) ? llm_to_f32(q_ptr[di]) : 0.0f;
-        acc[c] = 0.0f;
+    if (active_q) {
+        const llm_t* q_ptr = Q_var + ((long)(off_b + t) * nh + h) * d;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) {
+            int di = lane + c * 32;
+            q_reg[c] = (di < d) ? llm_to_f32(q_ptr[di]) : 0.0f;
+            acc[c] = 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) { q_reg[c] = 0.0f; acc[c] = 0.0f; }
     }
 
     float scale_log2 = rsqrtf((float)d) * LLM_LOG2E;
     float m = -1e30f;
     float l = 0.0f;
 
-    for (int k = warp; k <= pos; k += WARPS) {
-        const llm_t* kp = k_bh + (long)k * d;
-        const llm_t* vp = v_bh + (long)k * d;
-        float dot = 0.0f;
-        #pragma unroll
-        for (int c = 0; c < D_ELEMS; c++) {
-            int di = lane + c * 32;
-            if (di < d) dot += q_reg[c] * llm_to_f32(kp[di]);
-        }
-        dot = llm_warp_sum(dot) * scale_log2;
+    for (int k0 = 0; k0 <= max_pos; k0 += BK) {
+        int tile_len = max_pos - k0 + 1;
+        if (tile_len > BK) tile_len = BK;
 
-        float m_new = fmaxf(m, dot);
-        float alpha = (m <= -1e29f) ? 0.0f : exp2f(m - m_new);
-        float p = exp2f(dot - m_new);
-        l = l * alpha + p;
         #pragma unroll
-        for (int c = 0; c < D_ELEMS; c++) {
-            int di = lane + c * 32;
-            float vv = (di < d) ? llm_to_f32(vp[di]) : 0.0f;
-            acc[c] = acc[c] * alpha + p * vv;
-        }
-        m = m_new;
-    }
-
-    if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
-    #pragma unroll
-    for (int c = 0; c < D_ELEMS; c++) {
-        int di = lane + c * 32;
-        if (di < d) s_acc[warp][di] = acc[c];
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-        float m_blk = -1e30f;
-        #pragma unroll
-        for (int w = 0; w < WARPS; w++) m_blk = fmaxf(m_blk, s_m[w]);
-        float l_blk = 0.0f;
-        float w_scale[WARPS];
-        #pragma unroll
-        for (int w = 0; w < WARPS; w++) {
-            w_scale[w] = (s_m[w] <= -1e29f) ? 0.0f : exp2f(s_m[w] - m_blk);
-            l_blk += s_l[w] * w_scale[w];
-        }
-        float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
-        llm_t* out_p = out_flat + ((long)b * C + t) * (nh * d) + (long)h * d;
-        #pragma unroll
-        for (int c = 0; c < D_ELEMS; c++) {
-            int di = lane + c * 32;
-            if (di < d) {
-                float v = 0.0f;
+        for (int rr = 0; rr < 2; rr++) {
+            int r = warp * 2 + rr;
+            if (r < tile_len) {
+                const llm_t* kp = k_bh + (long)(k0 + r) * d;
+                const llm_t* vp = v_bh + (long)(k0 + r) * d;
                 #pragma unroll
-                for (int w = 0; w < WARPS; w++) v += s_acc[w][di] * w_scale[w];
-                out_p[di] = llm_from_f32(v * inv_l);
+                for (int c = 0; c < D_ELEMS; c++) {
+                    int di = lane + c * 32;
+                    if (di < d) {
+                        s_K[r][di] = kp[di];
+                        s_V[r][di] = vp[di];
+                    }
+                }
             }
         }
+        __syncthreads();
+
+        if (active_q) {
+            int my_k_end = my_pos - k0 + 1;
+            if (my_k_end > tile_len) my_k_end = tile_len;
+            for (int kk = 0; kk < my_k_end; kk++) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) {
+                    int di = lane + c * 32;
+                    if (di < d) dot += q_reg[c] * llm_to_f32(s_K[kk][di]);
+                }
+                dot = llm_warp_sum(dot) * scale_log2;
+
+                float m_new = fmaxf(m, dot);
+                float alpha = (m <= -1e29f) ? 0.0f : exp2f(m - m_new);
+                float p = exp2f(dot - m_new);
+                l = l * alpha + p;
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) {
+                    int di = lane + c * 32;
+                    float vv = (di < d) ? llm_to_f32(s_V[kk][di]) : 0.0f;
+                    acc[c] = acc[c] * alpha + p * vv;
+                }
+                m = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_q) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        llm_t* out_p = out_flat + (long)(off_b + t) * (nh * d) + (long)h * d;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) {
+            int di = lane + c * 32;
+            if (di < d) out_p[di] = llm_from_f32(acc[c] * inv_l);
+        }
+    }
+}
+
+// Gather last real token hidden state from ragged `src` (N_tot, H) into `dst` (B, H).
+__global__ void llm_gather_varlen_ragged_last_kernel(llm_t* __restrict__ dst,
+        const llm_t* __restrict__ src, const int* __restrict__ slot_off,
+        const int* __restrict__ slot_len, int B, int H) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B * H) return;
+    int h = (int)(idx % H);
+    int b = (int)(idx / H);
+    int cl = slot_len[b];
+    if (cl <= 0) return;
+    int last_i = slot_off[b] + cl - 1;
+    dst[idx] = src[(long)last_i * H + h];
+}
+
+// Broadcast shared-prefix KV cache [0..prefix_len-1] from `src_slot` to all slots in `dst_mask` (or single `dst_slot`),
+// across all L layers and both K & V in a single high-bandwidth pass!
+__global__ void llm_kv_broadcast_prefix_kernel(
+        llm_t* __restrict__ kv_cache,
+        int L, int max_B, int nkv, int max_T, int d,
+        int src_slot, uint64_t dst_mask, int prefix_len) {
+    long total_per_slot = (long)L * 2 * nkv * prefix_len * d;
+#if !defined(LLM_PRECISION_FLOAT)
+    if ((d & 7) == 0) {
+        long total8 = total_per_slot >> 3;
+        long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total8) return;
+        int d8 = d >> 3;
+        int di8 = (int)(idx % d8);
+        long r = idx / d8;
+        int t = (int)(r % prefix_len);
+        r /= prefix_len;
+        int kvh = (int)(r % nkv);
+        long lkv = r / nkv; // 0 .. 2*L-1
+        long layer_base = lkv * (long)max_B * nkv * max_T * d8;
+        long inner = ((long)kvh * max_T + t) * d8 + di8;
+        uint4* kv8 = (uint4*)kv_cache;
+        uint4 val = kv8[layer_base + (long)src_slot * nkv * max_T * d8 + inner];
+        uint64_t m = dst_mask;
+        while (m) {
+            int dst = __ffsll((long long)m) - 1;
+            m &= (m - 1);
+            kv8[layer_base + (long)dst * nkv * max_T * d8 + inner] = val;
+        }
+        return;
+    }
+#endif
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_per_slot) return;
+    int di = (int)(idx % d);
+    long r = idx / d;
+    int t = (int)(r % prefix_len);
+    r /= prefix_len;
+    int kvh = (int)(r % nkv);
+    long lkv = r / nkv;
+    long layer_base = lkv * (long)max_B * nkv * max_T * d;
+    long inner = ((long)kvh * max_T + t) * d + di;
+    llm_t val = kv_cache[layer_base + (long)src_slot * nkv * max_T * d + inner];
+    uint64_t m = dst_mask;
+    while (m) {
+        int dst = __ffsll((long long)m) - 1;
+        m &= (m - 1);
+        kv_cache[layer_base + (long)dst * nkv * max_T * d + inner] = val;
+    }
+}
+
+__global__ void llm_broadcast_h_slot_kernel(
+        llm_t* __restrict__ h_buf, int H, int src_slot, uint64_t dst_mask) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    llm_t val = h_buf[(long)src_slot * H + i];
+    uint64_t m = dst_mask;
+    while (m) {
+        int dst = __ffsll((long long)m) - 1;
+        m &= (m - 1);
+        h_buf[(long)dst * H + i] = val;
     }
 }
 
@@ -501,7 +690,8 @@ __global__ void llm_sample_logits_kernel(
         float temperature, int top_k, float top_p,
         uint64_t seed_val, const uint64_t* seed_d,
         int step_val, const int* step_d,
-        int max_new, int eos_token_id) {
+        int max_new, int eos_token_id,
+        const uint64_t* slot_seeds_d = nullptr) {
     __shared__ float s_val[32];
     __shared__ int s_idx[32];
     __shared__ float s_sum[32];
@@ -516,7 +706,8 @@ __global__ void llm_sample_logits_kernel(
     int b = blockIdx.x;
     if (b >= B) return;
     int step = step_d ? step_d[0] : step_val;
-    uint64_t seed = seed_d ? seed_d[0] : seed_val;
+    uint64_t seed = slot_seeds_d ? slot_seeds_d[b] : (seed_d ? seed_d[0] : seed_val);
+    uint32_t rng_b = slot_seeds_d ? 0u : (uint32_t)b;
 
     if (finished && finished[b]) {
         if (threadIdx.x == 0) {
@@ -568,7 +759,7 @@ __global__ void llm_sample_logits_kernel(
             float best_g = -1e30f;
             int best_v = 0;
             curandStatePhilox4_32_10_t rng;
-            uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
+            uint64_t rng_seq = ((uint64_t)rng_b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
             curand_init(seed, rng_seq, 0, &rng);
             for (int v = threadIdx.x; v < V; v += blockDim.x) {
                 float u = curand_uniform(&rng);
@@ -695,7 +886,7 @@ __global__ void llm_sample_logits_kernel(
                         keep_sum = acc;
                     }
                     curandStatePhilox4_32_10_t rng;
-                    uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12);
+                    uint64_t rng_seq = ((uint64_t)rng_b << 32) | ((uint64_t)(uint32_t)step << 12);
                     curand_init(seed, rng_seq, 0, &rng);
                     float u = curand_uniform(&rng);
                     float target = u * keep_sum;
@@ -819,17 +1010,24 @@ struct LLMGenerator {
     int*   d_pstarts = nullptr;      // (max_B,)
     int*   d_pos_b = nullptr;        // (max_B,) per-seq KV position for multi-turn rollouts
     int*   d_chunk_len = nullptr;    // (max_B,) per-seq append chunk length for multi-turn prefill
+    int*   d_slot_off = nullptr;     // (max_B,) per-seq token offset in ragged varlen prefill
+    int*   pf_tok_slot = nullptr;    // (max_B * pf_max_T,) per-token slot index in ragged varlen prefill
     int*   d_out_tokens = nullptr;   // (max_B * max_T,)
     float* d_out_lp = nullptr;       // (max_B * max_T,)
     unsigned char* d_finished = nullptr; // (max_B,)
     DecodeStepState* d_state = nullptr;
+    uint64_t* d_slot_seeds = nullptr;    // (max_B,) optional per-slot seeds for continuous batching
 
     cudaStream_t gen_stream = nullptr;
     cudaGraphExec_t decode_graph = nullptr;
+    cudaGraphExec_t mt_decode_graph = nullptr;
     bool use_decode_graph = true;
     int g_B = -1, g_max_new = -1, g_top_k = -1, g_eos = -2;
     float g_temp = -1.0f, g_top_p = -1.0f;
     bool g_has_pstarts = false, g_has_lp = false, g_do_lora = false;
+    int mt_g_B = -1, mt_g_max_turn = -1, mt_g_top_k = -1, mt_g_eos = -2;
+    float mt_g_temp = -1.0f, mt_g_top_p = -1.0f;
+    bool mt_g_do_lora = false, mt_g_has_slot_seeds = false;
     int pf_max_T = 0;
 
     bool use_flash = false;
@@ -838,6 +1036,7 @@ struct LLMGenerator {
         m = model;
         max_B = B_max;
         max_T = T_max;
+        max_splits = (m->be->sm_count >= 64) ? 16 : 8; // 16 splits keeps 142-SM L40S/H100 saturated at small B!
         int pf_T = (prefill_max_T > 0) ? prefill_max_T : T_max;
         pf_max_T = pf_T;
         use_decode_graph = enable_decode_graph;
@@ -893,10 +1092,13 @@ struct LLMGenerator {
         alloc.reg(&d_pstarts, (size_t)max_B);
         alloc.reg(&d_pos_b, (size_t)max_B);
         alloc.reg(&d_chunk_len, (size_t)max_B);
+        alloc.reg(&d_slot_off, (size_t)max_B);
+        alloc.reg(&pf_tok_slot, N_pf);
         alloc.reg(&d_out_tokens, (size_t)max_B * max_T);
         alloc.reg(&d_out_lp, (size_t)max_B * max_T);
         alloc.reg(&d_finished, (size_t)max_B);
         alloc.reg(&d_state, 1);
+        alloc.reg(&d_slot_seeds, (size_t)max_B);
         alloc.allocate(true);
         LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&gen_stream, cudaStreamNonBlocking));
     }
@@ -933,6 +1135,9 @@ struct LLMGenerator {
             pos_ptr = pf_pos_ids;
         }
 
+        bool async_nf4 = m->is_qlora && (N > LLM_NF4_FUSED_MAX_B);
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
+
         llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
             pf_x, m->embed, tokens_d, N, H);
 
@@ -942,7 +1147,13 @@ struct LLMGenerator {
             llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
 
             launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream);
-            m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_o, stream);
+                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N, qkv_dim, H, stream);
+            } else {
+                m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
+            }
             if (do_lora) {
                 m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_dim, kv_dim, stream);
             }
@@ -979,16 +1190,34 @@ struct LLMGenerator {
                     pf_o, pf_tmp_o, B, nh, P_len, d);
             }
 
-            m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                m->nf4_prefetch(0, w.q_gate_up, stream);
+                m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N, H, q_dim, stream);
+            } else {
+                m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+            }
             if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
             launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream);
 
-            m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_down, stream);
+                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_fpre, N, 2 * F, H, stream);
+            } else {
+                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T);
+            }
             if (do_lora) {
                 m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
-            m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N, H, F, stream);
+            } else {
+                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream, &w.fp8_down, max_B * pf_max_T);
+            }
             if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N * H);
         }
@@ -1009,12 +1238,16 @@ struct LLMGenerator {
         int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool async_nf4 = m->is_qlora && (B > LLM_NF4_FUSED_MAX_B);
 
         int S = 1;
         int ref_pos = (pos_d || pos_b_d) ? max_T : pos;
         if (B * nh < 2 * m->be->sm_count && ref_pos >= 32) S = 4;
         if (B * nh < m->be->sm_count && ref_pos >= 256) S = 8;
+        if (B * nh * 2 < m->be->sm_count && ref_pos >= 512) S = 16;
         if (S > max_splits) S = max_splits;
+
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
 
         llm_embed_fwd_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, m->embed, cur_tokens_d, B, H);
 
@@ -1024,7 +1257,13 @@ struct LLMGenerator {
             llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
 
             launch_llm_rmsnorm_fwd(u1, nullptr, x_cur, w.norm1, B, H, c.rms_norm_eps, stream);
-            m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_o, stream);
+                m->be->linear_fwd(u1, m->q_dequant_buf[0], qkv, B, qkv_dim, H, stream);
+            } else {
+                m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream, &w.fp8_qkv, max_B);
+            }
             if (do_lora) {
                 m->lora_qkv_fwd(u1, m->lora[l], pf_lora_tmp, qkv, B, H, q_dim, kv_dim, stream);
             }
@@ -1047,16 +1286,34 @@ struct LLMGenerator {
                     o_flat, part_acc, part_ml, B, nh, d, S);
             }
 
-            m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                m->nf4_prefetch(0, w.q_gate_up, stream);
+                m->be->linear_fwd(o_flat, m->q_dequant_buf[1], tmp_h, B, H, q_dim, stream);
+            } else {
+                m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream, &w.fp8_o, max_B);
+            }
             if (do_lora) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
             launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream);
 
-            m->weight_linear_fwd(u2, w.w_gate_up, w.q_gate_up, ffn_pre, B, 2 * F, H, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_down, stream);
+                m->be->linear_fwd(u2, m->q_dequant_buf[0], ffn_pre, B, 2 * F, H, stream);
+            } else {
+                m->weight_linear_fwd(u2, w.w_gate_up, w.q_gate_up, ffn_pre, B, 2 * F, H, stream, &w.fp8_gate_up, max_B);
+            }
             if (do_lora) {
                 m->lora_gu_fwd(u2, m->lora[l], pf_lora_tmp, ffn_pre, B, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(B, F), LLM_BLOCK_SIZE, 0, stream>>>(ffn_act, ffn_pre, B, F);
-            m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                m->be->linear_fwd(ffn_act, m->q_dequant_buf[1], tmp_h, B, H, F, stream);
+            } else {
+                m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream, &w.fp8_down, max_B);
+            }
             if (do_lora) lora_fwd_gen(ffn_act, m->lora[l].Ad, m->lora[l].Bd, tmp_h, B, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, x_mid, tmp_h, (long)B * H);
         }
@@ -1065,78 +1322,143 @@ struct LLMGenerator {
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
-    // Multi-turn chunked KV-cache append: feeds `h_toks_padded` (B, C) into kv_cache[b] starting at
-    // `h_start_pos[b]` (length `h_chunk_len[b]`), saving each active sequence's last-token hidden state in `tmp_h`!
-    void prefill_append_chunk(const int* h_toks_padded, const int* h_start_pos, const int* h_chunk_len,
-            int B, int C, cudaStream_t stream) {
-        LLM_CHECK(B <= max_B && C > 0 && C <= pf_max_T, "prefill_append_chunk exceeds max_B / pf_max_T");
+    // Ragged-Varlen Multi-Turn KV-cache append: processes ONLY the `N_tot = sum(h_slot_len)` real tokens
+    // (zero padding waste across finished or uneven slots!) with fused QKV-prep-append & async NF4 overlap!
+    void prefill_append_ragged(const int* h_toks, const int* h_tok_slot, const int* h_pos_ids,
+            const int* h_start_pos, const int* h_slot_off, const int* h_slot_len,
+            int B, int N_tot, int max_cl, cudaStream_t stream, int slot_offset = 0) {
+        LLM_CHECK(slot_offset >= 0 && slot_offset + B <= max_B && N_tot > 0 && N_tot <= max_B * pf_max_T,
+            "prefill_append_ragged exceeds max_B / pf_max_T");
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
-        int N = B * C;
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
+        size_t kv_slot_stride = (size_t)nkv * max_T * d;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool async_nf4 = m->is_qlora && (N_tot > LLM_NF4_FUSED_MAX_B);
 
-        std::vector<int> h_pos_ids((size_t)N, 0);
-        for (int b = 0; b < B; b++) {
-            int sp = h_start_pos[b], cl = h_chunk_len[b];
-            for (int t = 0; t < cl; t++) h_pos_ids[(size_t)b * C + t] = sp + t;
-        }
-        LLM_CUDA_CHECK(cudaMemcpyAsync(d_prompt, h_toks_padded, (size_t)N * sizeof(int), cudaMemcpyHostToDevice, stream));
-        LLM_CUDA_CHECK(cudaMemcpyAsync(pf_pos_ids, h_pos_ids.data(), (size_t)N * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_prompt, h_toks, (size_t)N_tot * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(pf_tok_slot, h_tok_slot, (size_t)N_tot * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(pf_pos_ids, h_pos_ids, (size_t)N_tot * sizeof(int), cudaMemcpyHostToDevice, stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos_b, h_start_pos, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
-        LLM_CUDA_CHECK(cudaMemcpyAsync(d_chunk_len, h_chunk_len, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_slot_off, h_slot_off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+        LLM_CUDA_CHECK(cudaMemcpyAsync(d_chunk_len, h_slot_len, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-        llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
-            pf_x, m->embed, d_prompt, N, H);
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
 
+        llm_embed_fwd_kernel<<<llm_grid((long)N_tot * H), LLM_BLOCK_SIZE, 0, stream>>>(
+            pf_x, m->embed, d_prompt, N_tot, H);
+
+        int num_qt = (max_cl + 7) / 8;
         for (int l = 0; l < L; l++) {
             const LLMLayerWeights& w = m->layers[l];
-            llm_t* k_layer = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
-            llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
+            llm_t* k_layer_base = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
+            llm_t* v_layer_base = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
+            llm_t* k_layer = k_layer_base + (size_t)slot_offset * kv_slot_stride;
+            llm_t* v_layer = v_layer_base + (size_t)slot_offset * kv_slot_stride;
 
-            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream);
-            m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream);
-            if (do_lora) {
-                m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_dim, kv_dim, stream);
+            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N_tot, H, c.rms_norm_eps, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_o, stream);
+                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N_tot, qkv_dim, H, stream);
+            } else {
+                m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N_tot, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
             }
-            llm_qkv_prep_fwd_kernel<<<(B * nh * C + 7) / 8, 256, 0, stream>>>(
-                pf_Q, pf_K, pf_V, nullptr, nullptr, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, pf_pos_ids, B, C, nh, nkv, d, c.rms_norm_eps, 0);
-            llm_kv_store_append_kernel<<<llm_grid((long)B * nkv * C * d), LLM_BLOCK_SIZE, 0, stream>>>(
-                k_layer, v_layer, pf_K, pf_V, d_pos_b, d_chunk_len, B, nkv, C, max_T, d);
+            if (do_lora) {
+                m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N_tot, H, q_dim, kv_dim, stream);
+            }
+            llm_qkv_prep_varlen_append_kernel<<<(N_tot * nh + 7) / 8, 256, 0, stream>>>(
+                pf_Q, k_layer_base, v_layer_base, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
+                m->rope_inv_freq, pf_tok_slot, pf_pos_ids, N_tot, nh, nkv, max_T, d, c.rms_norm_eps);
 
             if (d <= 64) {
-                llm_flash_prefill_append_kernel<2><<<B * nh * C, 128, 0, stream>>>(
-                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_chunk_len, B, nh, nkv, C, max_T, d);
+                llm_flash_prefill_append_varlen_kernel<2><<<B * nh * num_qt, 256, 0, stream>>>(
+                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
             } else {
-                llm_flash_prefill_append_kernel<4><<<B * nh * C, 128, 0, stream>>>(
-                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_chunk_len, B, nh, nkv, C, max_T, d);
+                llm_flash_prefill_append_varlen_kernel<4><<<B * nh * num_qt, 256, 0, stream>>>(
+                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
             }
 
-            m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream);
-            if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
-            launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                m->nf4_prefetch(0, w.q_gate_up, stream);
+                m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, q_dim, stream);
+            } else {
+                m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N_tot, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+            }
+            if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N_tot, H, q_dim, H, 0, stream);
+            launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream);
 
-            m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream);
+            if (async_nf4) {
+                m->nf4_wait(0, stream);
+                m->nf4_prefetch(1, w.q_down, stream);
+                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_fpre, N_tot, 2 * F, H, stream);
+            } else {
+                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N_tot, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T);
+            }
             if (do_lora) {
-                m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N, H, F, stream);
+                m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N_tot, H, F, stream);
             }
-            llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
-            m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream);
-            if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
-            llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N * H);
+            llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N_tot, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N_tot, F);
+            if (async_nf4) {
+                m->nf4_wait(1, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N_tot, H, F, stream);
+            } else {
+                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N_tot, H, F, stream, &w.fp8_down, max_B * pf_max_T);
+            }
+            if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N_tot, H, F, H, 0, stream);
+            llm_add_tensors_kernel<<<llm_vec8_grid((long)N_tot * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N_tot * H);
         }
 
         // Persist last-token hidden state per sequence (cl == 0 leaves previous chunk's tmp_h[b] intact!)
-        llm_gather_varlen_last_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(
-            tmp_h, pf_x, d_chunk_len, B, C, H);
+        llm_gather_varlen_ragged_last_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(
+            tmp_h + (size_t)slot_offset * H, pf_x, d_slot_off, d_chunk_len, B, H);
+    }
+
+    void broadcast_prefix_kv(int src_slot, uint64_t dst_mask, int prefix_len, bool copy_tmp_h, cudaStream_t stream) {
+        if (dst_mask == 0 || prefix_len <= 0) return;
+        const auto& c = m->cfg;
+        long total = (long)c.num_layers * 2 * c.num_kv_heads * prefix_len * c.head_dim;
+        long grid_n = (!LLM_USE_BF16 || (c.head_dim & 7) != 0) ? total : (total >> 3);
+        llm_kv_broadcast_prefix_kernel<<<llm_grid(grid_n), LLM_BLOCK_SIZE, 0, stream>>>(
+            kv_cache, c.num_layers, max_B, c.num_kv_heads, max_T, c.head_dim,
+            src_slot, dst_mask, prefix_len);
+        if (copy_tmp_h) {
+            llm_broadcast_h_slot_kernel<<<llm_grid(c.hidden_size), LLM_BLOCK_SIZE, 0, stream>>>(
+                tmp_h, c.hidden_size, src_slot, dst_mask);
+        }
+    }
+
+    // Host-only cublasLt FP8 plan warmup before CUDA-Graph capture (zero GPU state touched!)
+    void warmup_fp8_decode_plans(int B) const {
+        if (!m->use_fp8 || !m->fp8_ctx.hw_fp8) return;
+        int B_pad = ((B + 15) / 16) * 16;
+        const auto& c = m->cfg;
+        int H = c.hidden_size, q_dim = c.q_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
+        if (m->is_fp8_lora) {
+            if (B <= LLM_FP8_FUSED_MAX_B || B_pad > max_B) return;
+            for (int l = 0; l < c.num_layers; l++) {
+                const auto& w = m->layers[l];
+                if (w.fp8_qkv.scale)     m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_qkv.scale->scale),     B_pad, qkv_dim, H);
+                if (w.fp8_o.scale)       m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_o.scale->scale),       B_pad, H, q_dim);
+                if (w.fp8_gate_up.scale) m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_gate_up.scale->scale), B_pad, 2 * F, H);
+                if (w.fp8_down.scale)    m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_down.scale->scale),    B_pad, H, F);
+            }
+        } else if (B % 16 == 0) {
+            cublasLtMatmulDesc_t d = m->fp8_ctx.get_desc(&m->fp8_ctx.sc_b->scale);
+            m->fp8_ctx.get_shape_plan(m->be, d, B, qkv_dim, H);
+            m->fp8_ctx.get_shape_plan(m->be, d, B, H, q_dim);
+            m->fp8_ctx.get_shape_plan(m->be, d, B, 2 * F, H);
+            m->fp8_ctx.get_shape_plan(m->be, d, B, H, F);
+        }
     }
 
     // Sync any unsynced tokens in `traj_toks[b][kv_synced[b]..end]` into KV cache (chunked in <= pf_max_T!)
     // and generate up to `max_turn_tokens` for every active sequence!
-    // Appends generated tokens directly to `traj_toks[b]` and `out_turn_toks[b]`, updating `kv_synced[b]`.
+    // Supports automatic shared-prefix KV reuse (live-slot + fresh-batch LCP) and CUDA-Graphed decode.
     void generate_turn_batch(
             std::vector<std::vector<int>>& traj_toks,
             std::vector<int>& kv_synced,
@@ -1144,12 +1466,75 @@ struct LLMGenerator {
             int B, int max_turn_tokens,
             float temperature, uint64_t seed, int eos_token_id,
             int top_k, float top_p,
-            std::vector<std::vector<int>>& out_turn_toks) {
+            std::vector<std::vector<int>>& out_turn_toks,
+            const uint64_t* slot_seeds_h = nullptr) {
         LLM_CHECK(B <= max_B && max_turn_tokens > 0, "invalid generate_turn_batch args");
         out_turn_toks.assign((size_t)B, {});
 
-        // 1. Chunked KV-cache sync for all unsynced tokens of active episodes
+        // 0. Automatic Shared-Prefix KV Reuse (100% mathematically identical via causal attention!)
+        // 0a. If a fresh slot (kv_synced==0) shares a prefix >= 32 with an ALREADY-synced live slot,
+        //     copy that prefix directly (clamped to lim-1 so the remaining suffix sets tmp_h[b]!).
         bool did_sync = false;
+        if (B <= 64) {
+            for (int b = 0; b < B; b++) {
+                if (ep_done[b] || kv_synced[b] != 0) continue;
+                int lim_b = ((int)traj_toks[b].size() < max_T) ? (int)traj_toks[b].size() : max_T;
+                if (lim_b <= 32) continue;
+                int best_src = -1, best_len = 31;
+                for (int s = 0; s < B; s++) {
+                    if (s == b || ep_done[s] || kv_synced[s] < 32) continue;
+                    int cap = kv_synced[s];
+                    if (lim_b - 1 < cap) cap = lim_b - 1;
+                    int k = 0;
+                    while (k < cap && traj_toks[b][(size_t)k] == traj_toks[s][(size_t)k]) k++;
+                    if (k > best_len) { best_len = k; best_src = s; }
+                }
+                if (best_src >= 0) {
+                    broadcast_prefix_kv(best_src, 1ULL << b, best_len, false, gen_stream);
+                    kv_synced[b] = best_len;
+                    did_sync = true;
+                }
+            }
+
+            // 0b. If >= 2 fresh slots remain with kv_synced==0, compute their longest common prefix,
+            //     prefill it ONCE at B=1 into fresh[0], and broadcast KV (+ tmp_h) to all fresh slots!
+            std::vector<int> fresh;
+            for (int b = 0; b < B; b++) {
+                if (!ep_done[b] && kv_synced[b] == 0 && !traj_toks[b].empty()) fresh.push_back(b);
+            }
+            if (fresh.size() >= 2) {
+                int src = fresh[0];
+                int lcp = ((int)traj_toks[src].size() < max_T) ? (int)traj_toks[src].size() : max_T;
+                for (size_t fi = 1; fi < fresh.size(); fi++) {
+                    int b = fresh[fi];
+                    int lim = ((int)traj_toks[b].size() < max_T) ? (int)traj_toks[b].size() : max_T;
+                    if (lim < lcp) lcp = lim;
+                    int k = 0;
+                    while (k < lcp && traj_toks[src][(size_t)k] == traj_toks[b][(size_t)k]) k++;
+                    lcp = k;
+                }
+                if (lcp >= 32) {
+                    int pos = 0;
+                    while (pos < lcp) {
+                        int C = (lcp - pos <= pf_max_T) ? (lcp - pos) : pf_max_T;
+                        std::vector<int> h_ts((size_t)C, src);
+                        std::vector<int> h_pi((size_t)C);
+                        for (int t = 0; t < C; t++) h_pi[(size_t)t] = pos + t;
+                        int sp1 = pos, off1 = 0, cl1 = C;
+                        prefill_append_ragged(traj_toks[src].data() + pos, h_ts.data(), h_pi.data(),
+                            &sp1, &off1, &cl1, 1, C, C, gen_stream, src);
+                        pos += C;
+                    }
+                    uint64_t dmask = 0ULL;
+                    for (size_t fi = 1; fi < fresh.size(); fi++) dmask |= (1ULL << fresh[fi]);
+                    broadcast_prefix_kv(src, dmask, lcp, true, gen_stream);
+                    for (int b : fresh) kv_synced[b] = lcp;
+                    did_sync = true;
+                }
+            }
+        }
+
+        // 1. Ragged-Varlen chunked KV-cache sync (packs ONLY real unsynced tokens — ZERO padding waste!)
         while (true) {
             int max_rem = 0;
             for (int b = 0; b < B; b++) {
@@ -1160,21 +1545,35 @@ struct LLMGenerator {
             }
             if (max_rem == 0) break;
             did_sync = true;
-            int C = (max_rem <= pf_max_T) ? max_rem : pf_max_T;
-            std::vector<int> h_pad((size_t)B * C, 0);
+            int C_lim = (max_rem <= pf_max_T) ? max_rem : pf_max_T;
+            std::vector<int> h_toks;
+            std::vector<int> h_tslot;
+            std::vector<int> h_pids;
             std::vector<int> h_sp((size_t)B, 0);
+            std::vector<int> h_off((size_t)B, 0);
             std::vector<int> h_cl((size_t)B, 0);
+            int cur_off = 0, max_cl = 0;
             for (int b = 0; b < B; b++) {
                 if (ep_done[b]) continue;
                 int lim = ((int)traj_toks[b].size() < max_T) ? (int)traj_toks[b].size() : max_T;
                 int rem = lim - kv_synced[b];
-                int take = (rem <= C) ? rem : C;
+                int take = (rem <= C_lim) ? rem : C_lim;
                 h_sp[b] = kv_synced[b];
+                h_off[b] = cur_off;
                 h_cl[b] = take;
-                for (int t = 0; t < take; t++) h_pad[(size_t)b * C + t] = traj_toks[b][(size_t)(kv_synced[b] + t)];
+                if (take > max_cl) max_cl = take;
+                for (int t = 0; t < take; t++) {
+                    h_toks.push_back(traj_toks[b][(size_t)(kv_synced[b] + t)]);
+                    h_tslot.push_back(b);
+                    h_pids.push_back(kv_synced[b] + t);
+                }
+                cur_off += take;
             }
-            prefill_append_chunk(h_pad.data(), h_sp.data(), h_cl.data(), B, C, gen_stream);
-            for (int b = 0; b < B; b++) kv_synced[b] += h_cl[b];
+            if (cur_off > 0) {
+                prefill_append_ragged(h_toks.data(), h_tslot.data(), h_pids.data(),
+                    h_sp.data(), h_off.data(), h_cl.data(), B, cur_off, max_cl, gen_stream, 0);
+                for (int b = 0; b < B; b++) kv_synced[b] += h_cl[b];
+            }
         }
         if (did_sync) {
             const auto& c = m->cfg;
@@ -1197,6 +1596,11 @@ struct LLMGenerator {
         }
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_finished, h_fin.data(), (size_t)B, cudaMemcpyHostToDevice, gen_stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos_b, kv_synced.data(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+        const uint64_t* sseeds_ptr = nullptr;
+        if (slot_seeds_h) {
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_slot_seeds, slot_seeds_h, (size_t)B * sizeof(uint64_t), cudaMemcpyHostToDevice, gen_stream));
+            sseeds_ptr = d_slot_seeds;
+        }
 
         DecodeStepState h_st{};
         h_st.pos = 0;
@@ -1205,18 +1609,44 @@ struct LLMGenerator {
         h_st.seed = seed;
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_state, &h_st, sizeof(DecodeStepState), cudaMemcpyHostToDevice, gen_stream));
 
-        // Sample step 0 from logits produced by prefill_append_chunk
+        // Sample step 0 from logits produced by prefill_append_chunk (d_state->step stays 0 so first advance sets it to 1!)
         llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
             d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
             logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
-            seed, &d_state->seed, 0, &d_state->step, max_turn_tokens, eos_token_id);
+            seed, &d_state->seed, 0, &d_state->step, max_turn_tokens, eos_token_id, sseeds_ptr);
 
-        int h_step1 = 1;
-        LLM_CUDA_CHECK(cudaMemcpyAsync(&d_state->step, &h_step1, sizeof(int), cudaMemcpyHostToDevice, gen_stream));
+        // Capture/reuse full-layer Multi-Turn CUDA Graph (all L layers + LM head + advance + sample)
+        bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool has_ss = (sseeds_ptr != nullptr);
+        bool can_graph = use_decode_graph && (max_turn_tokens > 1);
+        if (can_graph) {
+            bool need_capture = (mt_decode_graph == nullptr) || mt_g_B != B || mt_g_max_turn != max_turn_tokens
+                || mt_g_top_k != top_k || mt_g_eos != eos_token_id || mt_g_temp != temperature
+                || mt_g_top_p != top_p || mt_g_do_lora != do_lora || mt_g_has_slot_seeds != has_ss;
+            if (need_capture) {
+                if (mt_decode_graph) { cudaGraphExecDestroy(mt_decode_graph); mt_decode_graph = nullptr; }
+                warmup_fp8_decode_plans(B);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
+                cudaGraph_t g = nullptr;
+                LLM_CUDA_CHECK(cudaStreamBeginCapture(gen_stream, cudaStreamCaptureModeRelaxed));
+                decode_step(d_cur, B, 0, gen_stream, nullptr, nullptr, d_pos_b, d_finished);
+                llm_mt_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_pos_b, d_finished, d_state, B, max_T);
+                llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+                    d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
+                    logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+                    seed, &d_state->seed, 1, &d_state->step, max_turn_tokens, eos_token_id, sseeds_ptr);
+                LLM_CUDA_CHECK(cudaStreamEndCapture(gen_stream, &g));
+                LLM_CUDA_CHECK(cudaGraphInstantiate(&mt_decode_graph, g, nullptr, nullptr, 0));
+                LLM_CUDA_CHECK(cudaGraphDestroy(g));
+                mt_g_B = B; mt_g_max_turn = max_turn_tokens; mt_g_top_k = top_k; mt_g_eos = eos_token_id;
+                mt_g_temp = temperature; mt_g_top_p = top_p; mt_g_do_lora = do_lora; mt_g_has_slot_seeds = has_ss;
+            }
+        }
 
         int executed_steps = max_turn_tokens;
         for (int step = 1; step < max_turn_tokens; step++) {
-            if (step == 1 || (step & 3) == 0) {
+            // Check EOS completion on every step (costs ~10us vs ~10-25ms per wasted 36-layer decode step!)
+            if (eos_token_id >= 0 && (step == 1 || step >= 2)) {
                 int h_done = 0;
                 LLM_CUDA_CHECK(cudaMemcpyAsync(&h_done, &d_state->done_count, sizeof(int), cudaMemcpyDeviceToHost, gen_stream));
                 LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
@@ -1225,12 +1655,16 @@ struct LLMGenerator {
                     break;
                 }
             }
-            decode_step(d_cur, B, 0, gen_stream, nullptr, nullptr, d_pos_b, d_finished);
-            llm_mt_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_pos_b, d_finished, d_state, B, max_T);
-            llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
-                d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
-                logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
-                seed, nullptr, step, nullptr, max_turn_tokens, eos_token_id);
+            if (can_graph && mt_decode_graph) {
+                LLM_CUDA_CHECK(cudaGraphLaunch(mt_decode_graph, gen_stream));
+            } else {
+                decode_step(d_cur, B, 0, gen_stream, nullptr, nullptr, d_pos_b, d_finished);
+                llm_mt_decode_advance_kernel<<<1, 1, 0, gen_stream>>>(d_pos_b, d_finished, d_state, B, max_T);
+                llm_sample_logits_kernel<<<B, 256, 0, gen_stream>>>(
+                    d_cur, d_out_tokens, nullptr, d_finished, &d_state->done_count,
+                    logits, B, m->cfg.vocab_size, temperature, top_k, top_p,
+                    seed, &d_state->seed, 1, &d_state->step, max_turn_tokens, eos_token_id, sseeds_ptr);
+            }
         }
         LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
 
@@ -1303,9 +1737,7 @@ struct LLMGenerator {
                 || g_top_p != top_p || g_has_pstarts != has_ps || g_has_lp != has_lp || g_do_lora != do_lora;
             if (need_capture) {
                 if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
-                // Capture 1 full decode step (all L layers + LM head + sample + EOS + advance)
-                // Save step-0 state? Wait: capture runs on dry state without corrupting step 0 because
-                // we capture BEFORE step 1 runs — actually capturing does NOT execute kernels!
+                warmup_fp8_decode_plans(B);
                 LLM_CUDA_CHECK(cudaStreamSynchronize(gen_stream));
                 cudaGraph_t g = nullptr;
                 LLM_CUDA_CHECK(cudaStreamBeginCapture(gen_stream, cudaStreamCaptureModeRelaxed));
@@ -1368,6 +1800,7 @@ struct LLMGenerator {
 
     void free_all() {
         if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
+        if (mt_decode_graph) { cudaGraphExecDestroy(mt_decode_graph); mt_decode_graph = nullptr; }
         if (gen_stream) { cudaStreamDestroy(gen_stream); gen_stream = nullptr; }
         alloc.free_all();
     }

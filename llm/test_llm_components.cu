@@ -615,8 +615,95 @@ static void cmd_fp8_test() {
     }
     double cosv = dot / (sqrt(nf * nr) + 1e-18);
     LLM_CHECK(cosv > 0.996, "FP8 linear forward cosine similarity too low!");
-    printf("  [PASS FP8 E4M3 (%s)] SQNR=%.2f dB | all-zero finite | GEMM cos=%.6f\n",
-        ctx.hw_fp8 ? "hw_cublasLt" : "sw_qdq", sqnr, cosv);
+    // 4. Pre-quantized FP8 LoRA weights (W + transposed W^T):
+    //    - Fused W8A16 decode GEMV (M = 1, 2, 4, 8)
+    //    - Pre-quantized forward (aligned M=64 & ragged M=45 with y_row_cap=64)
+    //    - TN backward dX via W^T (M=64)
+    //    - CUDA Graph capture + replay of BOTH fused decode and cached FP8 GEMM!
+    LLMAllocator fw_alloc;
+    LLMFP8Weight fW{}, fW_T{};
+    fW.rows = Out; fW.cols = In;
+    fW_T.rows = In; fW_T.cols = Out;
+    fw_alloc.reg(&fW.data, w_n);
+    fw_alloc.reg(&fW.scale, 1);
+    fw_alloc.reg(&fW_T.data, w_n);
+    fw_alloc.allocate(true);
+    fW_T.scale = fW.scale;
+    LLMFP8Context::quantize_weight_pair(fW, &fW_T, d_w, Out, In, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    int test_Ms[6] = {1, 2, 4, 8, 45, 64};
+    double min_fwd_cos = 1.0;
+    for (int mi = 0; mi < 6; mi++) {
+        int tm = test_Ms[mi];
+        ctx.linear_prequant(&be, d_x, fW, d_y_fp8, tm, Out, In, 0, M);
+        be.linear_fwd(d_x, d_w, d_y_ref, tm, Out, In, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        LLM_CUDA_CHECK(cudaMemcpy(h_yf, d_y_fp8, (size_t)tm * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_yr, d_y_ref, (size_t)tm * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double d2 = 0, n1 = 0, n2 = 0;
+        for (size_t i = 0; i < (size_t)tm * Out; i++) {
+            double a = llm_to_f32(h_yf[i]), b = llm_to_f32(h_yr[i]);
+            LLM_CHECK(isfinite(a), "FP8 prequant fwd produced non-finite output!");
+            d2 += a * b; n1 += a * a; n2 += b * b;
+        }
+        double c = d2 / (sqrt(n1 * n2) + 1e-18);
+        if (c < min_fwd_cos) min_fwd_cos = c;
+        LLM_CHECK(c > 0.996, "FP8 prequant fwd cosine too low!");
+    }
+
+    // Backward dX via transposed W^T (TN layout): dX(M, In) = dY(M, Out) @ W(Out, In)
+    llm_t *d_dx_fp8 = nullptr, *d_dx_ref = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_dx_fp8, x_n * sizeof(llm_t)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_dx_ref, x_n * sizeof(llm_t)));
+    // Re-use d_y_ref as dY (M, Out)
+    ctx.linear_prequant(&be, d_y_ref, fW_T, d_dx_fp8, M, In, Out, 0);
+    be.linear_bwd_dx(d_y_ref, d_w, d_dx_ref, M, Out, In, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    llm_t* h_dxf = (llm_t*)malloc(x_n * sizeof(llm_t));
+    llm_t* h_dxr = (llm_t*)malloc(x_n * sizeof(llm_t));
+    LLM_CUDA_CHECK(cudaMemcpy(h_dxf, d_dx_fp8, x_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    LLM_CUDA_CHECK(cudaMemcpy(h_dxr, d_dx_ref, x_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    double bdot = 0, bnf = 0, bnr = 0;
+    for (size_t i = 0; i < x_n; i++) {
+        double a = llm_to_f32(h_dxf[i]), b = llm_to_f32(h_dxr[i]);
+        LLM_CHECK(isfinite(a), "FP8 bwd_dx produced non-finite output!");
+        bdot += a * b; bnf += a * a; bnr += b * b;
+    }
+    double bcos = bdot / (sqrt(bnf * bnr) + 1e-18);
+    LLM_CHECK(bcos > 0.996, "FP8 TN backward dX cosine too low!");
+
+    // CUDA Graph capture + replay verification on BOTH M=4 (fused W8A16) and M=64 (cached FP8 GEMM + bwd dX)!
+    cudaStream_t gstream = nullptr;
+    LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking));
+    // Warmup already populated desc_cache & shape_cache above!
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t gexec = nullptr;
+    LLM_CUDA_CHECK(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeRelaxed));
+    ctx.linear_prequant(&be, d_x, fW, d_y_fp8, 4, Out, In, gstream, M);
+    ctx.linear_prequant(&be, d_x, fW, d_y_fp8, M, Out, In, gstream, M);
+    ctx.linear_prequant(&be, d_y_ref, fW_T, d_dx_fp8, M, In, Out, gstream);
+    LLM_CUDA_CHECK(cudaStreamEndCapture(gstream, &g));
+    LLM_CUDA_CHECK(cudaGraphInstantiate(&gexec, g, nullptr, nullptr, 0));
+    LLM_CUDA_CHECK(cudaGraphDestroy(g));
+    LLM_CUDA_CHECK(cudaMemsetAsync(d_y_fp8, 0, y_n * sizeof(llm_t), gstream));
+    LLM_CUDA_CHECK(cudaMemsetAsync(d_dx_fp8, 0, x_n * sizeof(llm_t), gstream));
+    LLM_CUDA_CHECK(cudaGraphLaunch(gexec, gstream));
+    LLM_CUDA_CHECK(cudaStreamSynchronize(gstream));
+    llm_t* h_dxg = (llm_t*)malloc(x_n * sizeof(llm_t));
+    LLM_CUDA_CHECK(cudaMemcpy(h_dxg, d_dx_fp8, x_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < x_n; i++) {
+        LLM_CHECK(fabsf(llm_to_f32(h_dxg[i]) - llm_to_f32(h_dxf[i])) < 1e-5f,
+            "FP8 CUDA-Graph replay differed from eager!");
+    }
+    cudaGraphExecDestroy(gexec);
+    cudaStreamDestroy(gstream);
+    free(h_dxf); free(h_dxr); free(h_dxg);
+    cudaFree(d_dx_fp8); cudaFree(d_dx_ref);
+    fw_alloc.free_all();
+
+    printf("  [PASS FP8 E4M3 (%s)] SQNR=%.2f dB | all-zero finite | dyn_cos=%.6f | prequant(M=1..64) min_cos=%.6f | bwd_dx_cos=%.6f | cudagraph=EXACT\n",
+        ctx.hw_fp8 ? "hw_cublasLt" : "sw_qdq", sqnr, cosv, min_fwd_cos, bcos);
 
     free(h_x); free(h_w); free(h_deq); free(h_yf); free(h_yr);
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_y_fp8); cudaFree(d_y_ref); cudaFree(d_deq);
@@ -998,7 +1085,7 @@ static void cmd_mt_gen_parity(const char* model_path, const char* in_bin, const 
     fclose(fp);
 
     LLMGenerator gen;
-    gen.init(&m, B, max_T, pf_max_T, false);
+    gen.init(&m, B, max_T, pf_max_T, true);
 
     std::vector<std::vector<int>> traj((size_t)B);
     std::vector<int> kv_synced((size_t)B, 0);

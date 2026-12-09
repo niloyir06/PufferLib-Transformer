@@ -311,7 +311,7 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     cudaGraphExec_t fwd_bwd_exec = nullptr;
     cudaGraphExec_t fwd_layers_exec = nullptr;
     cudaGraphExec_t bwd_layers_exec = nullptr;
-    if (tc.use_cudagraphs != 0 && !(m.use_fp8 && m.fp8_ctx.hw_fp8)) {
+    if (tc.use_cudagraphs != 0) {
         if (shard_has_dense) {
             m.zero_grads(train_stream);
             LLM_CUDA_CHECK(cudaMemsetAsync(m.loss_accum, 0, sizeof(float), train_stream));

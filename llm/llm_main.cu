@@ -245,6 +245,9 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--thinking=", &v)) mc.thinking = atoi(v);
         else if (match_arg(argv[i], "--death-penalty=", &v)) mc.death_penalty = (float)atof(v);
         else if (match_arg(argv[i], "--step-cost=", &v)) mc.step_cost = (float)atof(v);
+        else if (match_arg(argv[i], "--replay=", &v)) mc.replay_prob = (float)atof(v);
+        else if (match_arg(argv[i], "--replay-max=", &v)) mc.replay_max = atoi(v);
+        else if (match_arg(argv[i], "--dyn-rounds=", &v)) mc.dyn_rounds = atoi(v);
         else {
             fprintf(stderr, "Unknown arg: %s\n", argv[i]);
             return 1;
@@ -279,7 +282,7 @@ int main(int argc, char** argv) {
     } else if (strcmp(mode, "eval_dungeon") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_dungeon requires --model and --data");
         if (!seq_explicit) tc.seq_len = 4096;
-        run_eval_dungeon(model_path, data_path, tc, mc, eval_limit, temp, top_k, top_p);
+        run_eval_dungeon(model_path, data_path, tc, mc, eval_limit, temp, top_k, top_p, resume_path);
     } else {
         fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k|eval_dungeon)\n", mode);
         return 1;

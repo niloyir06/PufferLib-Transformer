@@ -38,6 +38,13 @@ struct MultiTurnConfig {
     int  thinking = 0;               // 0 = Qwen3 no-thinking (<think>\n\n</think>\n\n), 1 = allow thinking
     float death_penalty = 0.0f;
     float step_cost = 0.0f;
+    // Level replay (dungeon): a level whose group had both wins and losses goes into a buffer; each prompt
+    // is drawn from the buffer with probability replay_prob (weighted by the group's p(1-p)), otherwise
+    // fresh from the curriculum / uniform. A replayed level whose group comes back all-win or all-loss
+    // leaves the buffer. 0 = off.
+    float replay_prob = 0.0f;
+    int   replay_max = 256;
+    int   dyn_rounds = 0;   // dynamic sampling: up to this many sample+rollout rounds per step to collect mixed groups (0 = off)
 };
 
 // Polymorphic multi-turn environment interface (implement this to plug in any new game/verifier!)
@@ -46,6 +53,7 @@ struct LLMInteractiveEnv {
     virtual int num_tasks() const = 0;
     virtual std::string system_prompt() const = 0;
     virtual void reset_batch(const int* task_indices, int K) = 0;
+    virtual void reset_slot(int b, int task_idx) = 0;
     virtual std::string opening_obs(int b) const = 0;
     virtual bool is_done(int b) const = 0;
     virtual int max_turns_for(int b) const = 0;
@@ -105,11 +113,15 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
         games.resize((size_t)K);
         cur_level_idx.resize((size_t)K);
         for (int b = 0; b < K; b++) {
-            int li = task_indices[b] % levels.n;
-            if (li < 0) li += levels.n;
-            cur_level_idx[b] = li;
-            games[b].reset(&levels.levels[li], hint_level);
+            reset_slot(b, task_indices[b]);
         }
+    }
+
+    void reset_slot(int b, int task_idx) override {
+        int li = task_idx % levels.n;
+        if (li < 0) li += levels.n;
+        cur_level_idx[(size_t)b] = li;
+        games[(size_t)b].reset(&levels.levels[li], hint_level);
     }
 
     std::string opening_obs(int b) const override {
@@ -155,7 +167,160 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
     }
 };
 
-// Shared multi-turn chat formatting & rollout wave engine (used IDENTICALLY by GRPO training AND eval_dungeon!).
+// Shared continuous-batching multi-turn rollout engine (used IDENTICALLY by GRPO training AND eval_dungeon!).
+// Runs `N_total` episodes across `K_slots` concurrent GPU KV-cache slots, refilling finished slots immediately
+// so no GPU slot sits idle waiting for long episodes. Per-episode seeds are independent of slot assignment.
+template <typename DoneCb>
+static void rollout_multiturn_continuous(
+        LLMGenerator& gen,
+        const LLMTokenizer& tok,
+        LLMInteractiveEnv& env,
+        const int* task_indices,
+        int N_total, int K_slots, int max_T, int max_turn_tokens,
+        float temperature, int top_k, float top_p, uint64_t seed,
+        bool thinking_on,
+        std::vector<MultiTurnTrajectory>& out_trajs,
+        bool verbose_first,
+        DoneCb on_ep_done) {
+    out_trajs.assign((size_t)N_total, MultiTurnTrajectory{});
+    if (N_total <= 0) return;
+    int K = (K_slots < N_total) ? K_slots : N_total;
+    if (K < 1) K = 1;
+
+    // Qwen3 chat template: when thinking is OFF and tokenizer has <think>/</think>, prefill empty think block!
+    // Must match HF apply_chat_template(enable_thinking=False) exactly: "</think>" is followed by TWO newlines.
+    bool use_empty_think = (!thinking_on && tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
+    std::string asst_prefix = use_empty_think
+        ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        : "<|im_start|>assistant\n";
+    int im_end_id = (tok.hdr.im_end_id >= 0) ? tok.hdr.im_end_id : tok.hdr.eos_id;
+    std::string sys_block = std::string("<|im_start|>system\n") + env.system_prompt() + "<|im_end|>\n";
+
+    std::vector<int> init_tasks((size_t)K);
+    for (int s = 0; s < K; s++) init_tasks[(size_t)s] = task_indices[s];
+    env.reset_batch(init_tasks.data(), K);
+
+    std::vector<std::vector<int>> traj_toks((size_t)K);
+    std::vector<std::vector<unsigned char>> traj_msk((size_t)K);
+    std::vector<int> kv_synced((size_t)K, 0);
+    std::vector<unsigned char> ep_done((size_t)K, 0);
+    std::vector<int> slot_ep((size_t)K, -1);
+    std::vector<int> slot_turn((size_t)K, 0);
+    std::vector<int> slot_turn_lim((size_t)K, 0);
+    std::vector<int> slot_trunc((size_t)K, 0);
+    std::vector<uint64_t> slot_seeds((size_t)K, 0);
+
+    auto start_slot = [&](int s, int ep_idx, bool do_reset_env) {
+        if (do_reset_env) env.reset_slot(s, task_indices[ep_idx]);
+        slot_ep[s] = ep_idx;
+        slot_turn[s] = 0;
+        slot_turn_lim[s] = env.max_turns_for(s);
+        slot_trunc[s] = 0;
+        kv_synced[s] = 0;
+        ep_done[s] = 0;
+        traj_toks[s].clear();
+        traj_msk[s].clear();
+        std::string open_obs = env.opening_obs(s);
+        std::string turn0 = sys_block + "<|im_start|>user\n" + open_obs + "<|im_end|>\n" + asst_prefix;
+        std::vector<int> ids;
+        tok.encode(turn0, ids, true);
+        for (int id : ids) {
+            if ((int)traj_toks[s].size() >= max_T) break;
+            traj_toks[s].push_back(id);
+            traj_msk[s].push_back(0);
+        }
+        if (verbose_first && ep_idx == 0) {
+            printf("  [transcript lv=%d] %s\n", task_indices[0], open_obs.c_str());
+        }
+    };
+
+    for (int s = 0; s < K; s++) start_slot(s, s, false);
+    int next_ep = K;
+
+    auto finish_slot = [&](int s) {
+        int ep_idx = slot_ep[s];
+        if (ep_idx < 0) return;
+        MultiTurnTrajectory& tr = out_trajs[(size_t)ep_idx];
+        tr.tokens = std::move(traj_toks[s]);
+        tr.mask = std::move(traj_msk[s]);
+        tr.truncated_ctx = slot_trunc[s];
+        env.fill_outcome(s, tr);
+        slot_ep[s] = -1;
+        on_ep_done(ep_idx);
+        if (next_ep < N_total) {
+            start_slot(s, next_ep++, true);
+        } else {
+            ep_done[s] = 1;
+        }
+    };
+
+    while (true) {
+        int active = 0;
+        for (int s = 0; s < K; s++) {
+            if (slot_ep[s] < 0) { ep_done[s] = 1; continue; }
+            if (!ep_done[s] && (env.is_done(s) || (int)traj_toks[s].size() >= max_T - 2)) {
+                if (!env.is_done(s)) slot_trunc[s] = 1;
+                finish_slot(s);
+            }
+            if (slot_ep[s] >= 0 && !ep_done[s]) {
+                uint64_t ep_u = (uint64_t)(slot_ep[s] + 1);
+                uint64_t tr_u = (uint64_t)(slot_turn[s] + 1);
+                slot_seeds[s] = seed ^ (ep_u * 0x9E3779B97F4A7C15ULL) ^ (tr_u * 0xBF58476D1CE4E5B9ULL);
+                active++;
+            }
+        }
+        if (active == 0) break;
+
+        // Generate 1 assistant turn across all active slots in parallel (shared-prefix KV + CUDA-graphed decode!)
+        std::vector<std::vector<int>> turn_toks;
+        gen.generate_turn_batch(traj_toks, kv_synced, ep_done, K, max_turn_tokens,
+            temperature, seed, im_end_id, top_k, top_p, turn_toks, slot_seeds.data());
+
+        // Mark generated assistant tokens with mask=1, step env, append next observation (mask=0) or refill slot
+        for (int s = 0; s < K; s++) {
+            if (ep_done[s] || slot_ep[s] < 0) continue;
+            int ep_idx = slot_ep[s];
+            int turn = slot_turn[s];
+            for (size_t i = 0; i < turn_toks[s].size(); i++) {
+                traj_msk[s].push_back(1);
+            }
+            bool ended_with_im_end = (!turn_toks[s].empty() && turn_toks[s].back() == im_end_id);
+            std::string act_str = tok.decode(turn_toks[s].data(), (int)turn_toks[s].size(), true);
+            std::string obs_str = env.step(s, act_str);
+
+            if (verbose_first && ep_idx == 0 && turn < 6) {
+                std::string act_clean = DgTextGame::trim(act_str);
+                for (char& ch : act_clean) if (ch == '\n' || ch == '\r') ch = ' ';
+                size_t nl = obs_str.find('\n');
+                std::string first_line = (nl == std::string::npos) ? obs_str : obs_str.substr(0, nl);
+                printf("    t=%d act=[%s] -> %s\n", turn + 1, act_clean.c_str(), first_line.c_str());
+            }
+
+            slot_turn[s] = turn + 1;
+            if (env.is_done(s) || turn + 1 >= slot_turn_lim[s]) {
+                finish_slot(s);
+                continue;
+            }
+
+            // Append observation turn wrapper (all mask = 0)
+            std::string next_block = (ended_with_im_end ? "\n" : "<|im_end|>\n")
+                + std::string("<|im_start|>user\n") + obs_str + "<|im_end|>\n" + asst_prefix;
+            std::vector<int> next_ids;
+            tok.encode(next_block, next_ids, true);
+            if ((int)traj_toks[s].size() + (int)next_ids.size() + 2 >= max_T) {
+                slot_trunc[s] = 1;
+                finish_slot(s);
+                continue;
+            }
+            for (int id : next_ids) {
+                traj_toks[s].push_back(id);
+                traj_msk[s].push_back(0);
+            }
+        }
+    }
+}
+
+// Single-wave convenience wrapper (preserves exact API for tests & callers)
 static void rollout_multiturn_wave(
         LLMGenerator& gen,
         const LLMTokenizer& tok,
@@ -166,110 +331,8 @@ static void rollout_multiturn_wave(
         bool thinking_on,
         std::vector<MultiTurnTrajectory>& out_trajs,
         bool verbose_first = false) {
-    env.reset_batch(task_indices, K);
-    out_trajs.assign((size_t)K, MultiTurnTrajectory{});
-
-    // Qwen3 chat template: when thinking is OFF and tokenizer has <think>/</think>, prefill empty think block!
-    // Must match HF apply_chat_template(enable_thinking=False) exactly: "</think>" is followed by TWO newlines.
-    bool use_empty_think = (!thinking_on && tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
-    std::string asst_prefix = use_empty_think
-        ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        : "<|im_start|>assistant\n";
-    int im_end_id = (tok.hdr.im_end_id >= 0) ? tok.hdr.im_end_id : tok.hdr.eos_id;
-
-    std::vector<std::vector<int>> traj_toks((size_t)K);
-    std::vector<std::vector<unsigned char>> traj_msk((size_t)K);
-    std::vector<int> kv_synced((size_t)K, 0);
-    std::vector<unsigned char> ep_done((size_t)K, 0);
-    std::vector<int> turn_lim((size_t)K, 0);
-
-    auto append_text = [&](int b, const std::string& text, unsigned char mval) {
-        std::vector<int> ids;
-        tok.encode(text, ids, true);
-        for (int id : ids) {
-            if ((int)traj_toks[b].size() >= max_T) break;
-            traj_toks[b].push_back(id);
-            traj_msk[b].push_back(mval);
-        }
-    };
-
-    // Turn 0 prompt: system + opening observation + assistant prefix (all mask = 0)
-    std::string sys_block = std::string("<|im_start|>system\n") + env.system_prompt() + "<|im_end|>\n";
-    for (int b = 0; b < K; b++) {
-        turn_lim[b] = env.max_turns_for(b);
-        std::string open_obs = env.opening_obs(b);
-        std::string turn0 = sys_block + "<|im_start|>user\n" + open_obs + "<|im_end|>\n" + asst_prefix;
-        append_text(b, turn0, 0);
-        if (verbose_first && b == 0) {
-            printf("  [transcript lv=%d] %s\n", task_indices[0], open_obs.c_str());
-        }
-    }
-
-    int max_turns_wave = 0;
-    for (int b = 0; b < K; b++) if (turn_lim[b] > max_turns_wave) max_turns_wave = turn_lim[b];
-
-    for (int turn = 0; turn < max_turns_wave; turn++) {
-        int active = 0;
-        for (int b = 0; b < K; b++) {
-            if (!ep_done[b] && (env.is_done(b) || (int)traj_toks[b].size() >= max_T - 2)) {
-                if (!env.is_done(b)) out_trajs[b].truncated_ctx = 1;
-                ep_done[b] = 1;
-            }
-            if (!ep_done[b]) active++;
-        }
-        if (active == 0) break;
-
-        // Generate 1 assistant turn across all active sequences in parallel (reusing live KV caches!)
-        std::vector<std::vector<int>> turn_toks;
-        uint64_t turn_seed = seed ^ ((uint64_t)(turn + 1) * 0x9E3779B97F4A7C15ULL);
-        gen.generate_turn_batch(traj_toks, kv_synced, ep_done, K, max_turn_tokens,
-            temperature, turn_seed, im_end_id, top_k, top_p, turn_toks);
-
-        // Mark generated assistant tokens with mask=1, step env, append next observation (mask=0)
-        for (int b = 0; b < K; b++) {
-            if (ep_done[b]) continue;
-            for (size_t i = 0; i < turn_toks[b].size(); i++) {
-                traj_msk[b].push_back(1);
-            }
-            bool ended_with_im_end = (!turn_toks[b].empty() && turn_toks[b].back() == im_end_id);
-            std::string act_str = tok.decode(turn_toks[b].data(), (int)turn_toks[b].size(), true);
-            std::string obs_str = env.step(b, act_str);
-
-            if (verbose_first && b == 0 && turn < 6) {
-                std::string act_clean = DgTextGame::trim(act_str);
-                for (char& ch : act_clean) if (ch == '\n' || ch == '\r') ch = ' ';
-                size_t nl = obs_str.find('\n');
-                std::string first_line = (nl == std::string::npos) ? obs_str : obs_str.substr(0, nl);
-                printf("    t=%d act=[%s] -> %s\n", turn + 1, act_clean.c_str(), first_line.c_str());
-            }
-
-            if (env.is_done(b) || turn + 1 >= turn_lim[b]) {
-                ep_done[b] = 1;
-                continue;
-            }
-
-            // Append observation turn wrapper (all mask = 0)
-            std::string next_block = (ended_with_im_end ? "\n" : "<|im_end|>\n")
-                + std::string("<|im_start|>user\n") + obs_str + "<|im_end|>\n" + asst_prefix;
-            std::vector<int> next_ids;
-            tok.encode(next_block, next_ids, true);
-            if ((int)traj_toks[b].size() + (int)next_ids.size() + 2 >= max_T) {
-                out_trajs[b].truncated_ctx = 1;
-                ep_done[b] = 1;
-                continue;
-            }
-            for (int id : next_ids) {
-                traj_toks[b].push_back(id);
-                traj_msk[b].push_back(0);
-            }
-        }
-    }
-
-    for (int b = 0; b < K; b++) {
-        out_trajs[b].tokens = std::move(traj_toks[b]);
-        out_trajs[b].mask = std::move(traj_msk[b]);
-        env.fill_outcome(b, out_trajs[b]);
-    }
+    rollout_multiturn_continuous(gen, tok, env, task_indices, K, K, max_T, max_turn_tokens,
+        temperature, top_k, top_p, seed, thinking_on, out_trajs, verbose_first, [](int) {});
 }
 
 // Multi-Turn GRPO Training Loop (works with any LLMInteractiveEnv; wired to DungeonInteractiveEnv!).
@@ -308,8 +371,9 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     bool use_kl = (gc.kl_coef > 0.0f);
     size_t gen_kv_est = (size_t)K_ro * cfg.num_layers * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
         + (size_t)K_ro * cfg.vocab_size * sizeof(llm_t)
-        + (size_t)K_ro * pf_chunk_T * (cfg.hidden_size * 4 + cfg.intermediate_size * 3 + cfg.qkv_dim()) * sizeof(llm_t)
-        + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull);
+        + (size_t)K_ro * pf_chunk_T * (cfg.hidden_size * 5 + cfg.intermediate_size * 3 + cfg.qkv_dim() * 2) * sizeof(llm_t)
+        + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull)
+        + 1024ull * 1024ull * 1024ull;
     m.init_train(B_tr, T_max, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
         tc.use_fp8 != 0, tc.keep_layers, gen_kv_est);
 
@@ -319,8 +383,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         LLM_CUDA_CHECK(cudaMemcpy(ref_param_base, m.param_alloc.base, m.param_alloc.total_bytes, cudaMemcpyDeviceToDevice));
     }
 
+    if (tc.use_fp8 && !use_qlora) {
+        size_t max_dim = (size_t)(2 * cfg.intermediate_size > cfg.qkv_dim() ? 2 * cfg.intermediate_size : cfg.qkv_dim());
+        size_t pf_pad = (size_t)(((K_ro * pf_chunk_T + 15) / 16) * 16);
+        m.init_fp8_weights(false, pf_pad * max_dim);
+    }
+
     LLMGenerator gen;
-    gen.init(&m, K_ro, T_max, pf_chunk_T, false);
+    gen.init(&m, K_ro, T_max, pf_chunk_T, tc.use_cudagraphs != 0);
 
     LLMOptimizer opt;
     size_t trainable = register_model_with_optimizer(m, opt, tc.use_muon != 0);
@@ -329,7 +399,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
-    const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
+    const char* mode_str = use_qlora ? "QLoRA-NF4" : (m.is_fp8_lora ? (m.fp8_ctx.hw_fp8 ? "FP8-LoRA(hw)" : "FP8-LoRA(qdq)") : (lc.enabled() ? "LoRA" : "Full"));
     printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d | T_max=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
         mc.env_name, model_path, mode_str, lc.rank, m.stored_layers, cfg.num_layers,
         T_max, mc.max_turn_tokens, env.num_tasks(),
@@ -365,7 +435,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     cudaGraphExec_t fwd_layers_exec = nullptr;
     cudaGraphExec_t ref_layers_exec = nullptr;
     cudaGraphExec_t bwd_layers_exec = nullptr;
-    if (tc.use_cudagraphs != 0 && !(m.use_fp8 && m.fp8_ctx.hw_fp8)) {
+    if (tc.use_cudagraphs != 0) {
         m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         cudaGraph_t gf = nullptr;
@@ -437,6 +507,8 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
 
     int pad_tid = (tok.hdr.pad_id >= 0 && tok.hdr.pad_id < cfg.vocab_size) ? tok.hdr.pad_id : 0;
     unsigned int cu_rng = (unsigned int)tc.seed ^ 0x9E3779B9u;
+    struct ReplayEntry { int level; float score; };
+    std::vector<ReplayEntry> replay;
     double total_rollout_s = 0.0, total_train_s = 0.0;
     long long total_asst_toks_all = 0;
     double t_start = llm_wall_time();
@@ -444,11 +516,37 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     for (int step = start_step; step < tc.total_steps; step++) {
         double ts0 = llm_wall_time();
 
-        // 1. Sample `prompts_per_step` levels and replicate each `group_size` times
+        // 1. Sample `prompts_per_step` levels and replicate each `group_size` times.
+        //    With --dyn-rounds=R (dynamic sampling), repeat sample+rollout up to R rounds, keeping only
+        //    groups with both wins and losses until `prompts_per_step` of them are collected; any shortfall
+        //    is filled with the other groups (zero advantage).
         std::vector<int> step_tasks((size_t)B_ro);
+        std::vector<int> step_picked;
+        std::vector<MultiTurnTrajectory> trajs((size_t)B_ro);
+        std::vector<MultiTurnTrajectory> dyn_mixed, dyn_other;
+        int n_replayed = 0, n_rounds = 0;
+        const int max_rounds = (mc.dyn_rounds > 0) ? mc.dyn_rounds : 1;
+        for (int round = 0; round < max_rounds; round++) {
+        n_rounds++;
         for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-            int tidx = 0;
-            if (env.use_curriculum) {
+            int tidx = -1;
+            if (mc.replay_prob > 0.0f && !replay.empty() &&
+                (double)rand_r(&cu_rng) / ((double)RAND_MAX + 1.0) < mc.replay_prob) {
+                for (int tries = 0; tries < 8 && tidx < 0; tries++) {   // weighted by p(1-p), no repeats in a step
+                    double tot = 0;
+                    for (const auto& e : replay) tot += e.score;
+                    double u = (double)rand_r(&cu_rng) / ((double)RAND_MAX + 1.0) * tot;
+                    size_t j = 0;
+                    for (; j + 1 < replay.size() && u >= replay[j].score; j++) u -= replay[j].score;
+                    bool dup = false;
+                    for (int x : step_picked) dup |= (x == replay[j].level);
+                    if (!dup) tidx = replay[j].level;
+                }
+                if (tidx >= 0) n_replayed++;
+            }
+            if (tidx >= 0) {
+                // drawn from the replay buffer
+            } else if (env.use_curriculum) {
                 tidx = env.sample_curriculum_level(&cu_rng);
             } else {
                 if (t_cursor >= n_tasks) {
@@ -457,19 +555,36 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 }
                 tidx = task_perm[t_cursor++];
             }
+            step_picked.push_back(tidx);
             for (int g = 0; g < gc.group_size; g++) step_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
         }
 
-        // 2. Run multi-turn rollouts in waves of size K_ro (shared loop with eval_dungeon!)
-        std::vector<MultiTurnTrajectory> trajs((size_t)B_ro);
-        for (int w0 = 0; w0 < B_ro; w0 += K_ro) {
-            int cur_K = (w0 + K_ro <= B_ro) ? K_ro : (B_ro - w0);
-            std::vector<MultiTurnTrajectory> wave_trajs;
-            uint64_t wave_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL + (uint64_t)w0 * 131ULL;
-            rollout_multiturn_wave(gen, tok, env, step_tasks.data() + w0, cur_K,
-                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, wave_seed,
-                mc.thinking != 0, wave_trajs, false);
-            for (int i = 0; i < cur_K; i++) trajs[(size_t)(w0 + i)] = std::move(wave_trajs[(size_t)i]);
+        // 2. Run multi-turn rollouts with continuous slot-level batching (shared loop with eval_dungeon!)
+        {
+            uint64_t round_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL + (uint64_t)round * 7919ULL;
+            rollout_multiturn_continuous(gen, tok, env, step_tasks.data(), B_ro, K_ro,
+                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
+                mc.thinking != 0, trajs, false, [](int) {});
+        }
+        if (mc.dyn_rounds <= 0) break;
+        for (int pi = 0; pi < gc.prompts_per_step; pi++) {   // sort this round's groups into mixed / other
+            int wins = 0;
+            for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
+            bool mixed = wins > 0 && wins < gc.group_size;
+            std::vector<MultiTurnTrajectory>& dst = mixed ? dyn_mixed : dyn_other;
+            if ((int)dst.size() < B_ro)
+                for (int g = 0; g < gc.group_size; g++) dst.push_back(std::move(trajs[(size_t)(pi * gc.group_size + g)]));
+        }
+        if ((int)dyn_mixed.size() >= B_ro) break;
+        }   // rounds
+        if (mc.dyn_rounds > 0) {   // assemble the step: mixed groups first, then fill with the rest
+            int n_mixed_groups = (int)dyn_mixed.size() / gc.group_size;
+            size_t k = 0;
+            for (size_t i = 0; i < dyn_mixed.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_mixed[i]);
+            for (size_t i = 0; i < dyn_other.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_other[i]);
+            printf("[MT-GRPO] dyn: %d round(s), %d levels tried, %d mixed groups kept\n",
+                n_rounds, n_rounds * gc.prompts_per_step,
+                n_mixed_groups < gc.prompts_per_step ? n_mixed_groups : gc.prompts_per_step);
         }
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
@@ -481,6 +596,47 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 printf("[MT-GRPO] curriculum: stage %d/%d from step %d (%.0f game steps so far)\n",
                     env.cu.stage + 1, env.cu.n_stages, step + 2, env.cu.steps);
             }
+        }
+        {   // Per-group outcomes: which kind of level each prompt was and how many of its attempts won
+            std::string gl = "[MT-GRPO] groups:";
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                const MultiTurnTrajectory& t0 = trajs[(size_t)(pi * gc.group_size)];
+                const DgLevel& lv = env.levels.levels[t0.level_index];
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
+                char buf[96];
+                std::string tg;
+                for (int m = 0; m < 6; m++) if (lv.tags & (1 << m)) { if (!tg.empty()) tg += "+"; tg += "M" + std::to_string(m + 1); }
+                snprintf(buf, sizeof(buf), " %s/%s#%d %d/%d", tg.c_str(), lv.hard ? "h" : "e", t0.level_index, wins, gc.group_size);
+                gl += buf;
+            }
+            printf("%s\n", gl.c_str());
+        }
+        if (mc.replay_prob > 0.0f) {   // update the replay buffer with this step's groups
+            int n_new = 0, n_drop = 0;
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                int lvl = trajs[(size_t)(pi * gc.group_size)].level_index;
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
+                float p = (float)wins / (float)gc.group_size;
+                int j = -1;
+                for (size_t k = 0; k < replay.size(); k++) if (replay[k].level == lvl) { j = (int)k; break; }
+                if (wins > 0 && wins < gc.group_size) {
+                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); continue; }
+                    if ((int)replay.size() >= mc.replay_max) {
+                        size_t lo = 0;
+                        for (size_t k = 1; k < replay.size(); k++) if (replay[k].score < replay[lo].score) lo = k;
+                        replay.erase(replay.begin() + (long)lo);
+                    }
+                    replay.push_back({lvl, p * (1 - p)});
+                    n_new++;
+                } else if (j >= 0) {
+                    replay.erase(replay.begin() + j);
+                    n_drop++;
+                }
+            }
+            printf("[MT-GRPO] replay: %d/%d prompts replayed | buffer=%zu (+%d new, -%d dropped)\n",
+                n_replayed, gc.prompts_per_step, replay.size(), n_new, n_drop);
         }
 
         // 3. Compute group-normalized advantages & aggregate Dungeon diagnostics
@@ -514,8 +670,10 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         mean_rew /= B_ro; solve_r /= B_ro; vis_r /= B_ro; hack_r /= B_ro;
         relic_r /= B_ro; avg_steps /= B_ro; avg_len /= B_ro;
 
-        // 4. First-Fit-Decreasing varlen `doc_id` packing of all B_ro trajectories into fixed T_max slots!
-        //    Each trajectory b uses seq_l = min(len(tokens) - 1, T_max) input positions predicting tokens[1..seq_l].
+        // 4. First-Fit-Decreasing varlen `doc_id` packing of trajectories into fixed T_max slots!
+        //    Compute `total_valid_toks` over ALL B_ro trajectories first so grad_scale is 100% invariant
+        //    when !use_kl skips zero-advantage trajectories from GPU packing!
+        double total_valid_toks = 0.0;
         std::vector<int> ro_len((size_t)B_ro, 0), ro_order((size_t)B_ro);
         for (int b = 0; b < B_ro; b++) {
             int L = (int)trajs[(size_t)b].tokens.size();
@@ -523,7 +681,12 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             if (seq_l > T_max) seq_l = T_max;
             ro_len[(size_t)b] = seq_l;
             ro_order[(size_t)b] = b;
+            const auto& msk = trajs[(size_t)b].mask;
+            for (int j = 0; j < seq_l; j++) {
+                if (msk[(size_t)(j + 1)] != 0) total_valid_toks += 1.0;
+            }
         }
+        total_asst_toks_all += (long long)total_valid_toks;
         std::sort(ro_order.begin(), ro_order.end(), [&](int a, int b) {
             if (ro_len[(size_t)a] != ro_len[(size_t)b]) return ro_len[(size_t)a] > ro_len[(size_t)b];
             return a < b;
@@ -532,6 +695,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         std::vector<int> slot_used, slot_docs;
         std::vector<int> assign_slot((size_t)B_ro, -1), assign_off((size_t)B_ro, 0), assign_doc((size_t)B_ro, 0);
         for (int b : ro_order) {
+            if (!use_kl && fabsf(ro_adv[(size_t)b]) <= 1e-8f) continue; // exact 0 gradient when kl_coef==0
             int sl = ro_len[(size_t)b];
             if (sl <= 0) continue;
             int chosen = -1;
@@ -561,7 +725,6 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             h_full_msk[i] = 0.0f;
             h_full_adv[i] = 0.0f;
         }
-        double total_valid_toks = 0.0;
         for (int b = 0; b < B_ro; b++) {
             int s = assign_slot[(size_t)b];
             if (s < 0) continue;
@@ -580,18 +743,29 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 float mv = (msk[(size_t)(j + 1)] != 0) ? 1.0f : 0.0f;
                 h_full_msk[base + j] = mv;
                 h_full_adv[base + j] = adv_b;
-                total_valid_toks += mv;
             }
         }
-        total_asst_toks_all += (long long)total_valid_toks;
+
+        // Compute trimmed effective length per microbatch when B_tr==1 (skips trailing pad GEMMs losslessly!)
+        std::vector<int> mb_T_run((size_t)num_packed_mb, T_max);
+        if (B_tr == 1) {
+            for (int mb = 0; mb < num_packed_mb; mb++) {
+                int used = (mb < num_slots) ? slot_used[(size_t)mb] : 0;
+                int trun = ((used + 63) / 64) * 64;
+                if (trun < 64) trun = 64;
+                if (trun > T_max - 256) trun = T_max;
+                mb_T_run[(size_t)mb] = trun;
+            }
+        }
 
         // Build compact active-token arrays (ONLY assistant tokens -> skips ~80-90% of lm_head work!)
         int cur_act_off = 0;
         for (int mb = 0; mb < num_packed_mb; mb++) {
             size_t off = (size_t)mb * N_mb;
+            size_t n_mb_eff = (size_t)B_tr * (size_t)mb_T_run[(size_t)mb];
             mb_act_off[(size_t)mb] = cur_act_off;
             int cnt = 0;
-            for (size_t r = 0; r < N_mb; r++) {
+            for (size_t r = 0; r < n_mb_eff; r++) {
                 int tg = h_full_tgt[off + r];
                 float mk = h_full_msk[off + r];
                 if (tg >= 0 && mk > 0.0f) {
@@ -612,23 +786,28 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         bool any_nonzero_adv = false;
         for (int b = 0; b < B_ro; b++) if (fabsf(ro_adv[(size_t)b]) > 1e-8f) { any_nonzero_adv = true; break; }
         bool skip_zero_grad = (!any_nonzero_adv && (!use_kl || opt.step_count == 0));
+        bool need_old_lp = (gc.grpo_epochs > 1);
         if (total_valid_toks > 0.0 && !skip_zero_grad) {
-            // 5a. Live-policy old_lp
-            for (int mb = 0; mb < num_packed_mb; mb++) {
-                int n_act = mb_act_cnt[(size_t)mb];
-                if (n_act == 0) continue;
-                size_t off = (size_t)mb * N_mb;
-                int aoff = mb_act_off[(size_t)mb];
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                if (fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
-                else m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
-                model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                    d_olp_all + aoff, n_act, inv_T, grpo_stream);
+            // 5a. Live-policy old_lp (ONLY needed when grpo_epochs > 1; at ep=1 weights are identical -> ratio==1.0!)
+            if (need_old_lp) {
+                for (int mb = 0; mb < num_packed_mb; mb++) {
+                    int n_act = mb_act_cnt[(size_t)mb];
+                    if (n_act == 0) continue;
+                    int T_run = mb_T_run[(size_t)mb];
+                    size_t N_run = (size_t)B_tr * (size_t)T_run;
+                    size_t off = (size_t)mb * N_mb;
+                    int aoff = mb_act_off[(size_t)mb];
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
+                    else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
+                    model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
+                        d_olp_all + aoff, n_act, inv_T, grpo_stream);
+                }
             }
 
             // 5b. Reference-policy logprobs
@@ -638,16 +817,18 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 for (int mb = 0; mb < num_packed_mb; mb++) {
                     int n_act = mb_act_cnt[(size_t)mb];
                     if (n_act == 0) continue;
+                    int T_run = mb_T_run[(size_t)mb];
+                    size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (ref_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(ref_layers_exec, grpo_stream));
-                    else m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+                    if (T_run == T_max && ref_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(ref_layers_exec, grpo_stream));
+                    else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
                         d_ref_all + aoff, n_act, inv_T, grpo_stream);
                 }
@@ -666,23 +847,25 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 for (int mb = 0; mb < num_packed_mb; mb++) {
                     int n_act = mb_act_cnt[(size_t)mb];
                     if (n_act == 0) continue;
+                    int T_run = mb_T_run[(size_t)mb];
+                    size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
                     LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_adv, h_act_adv.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
-                    else m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
+                    else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                        d_olp_all + aoff, d_ref_all ? (d_ref_all + aoff) : nullptr,
-                        d_act_adv, d_metrics, n_act, (int)N_mb, inv_T, gc.clip_eps, gc.kl_coef,
+                        need_old_lp ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
+                        d_act_adv, d_metrics, n_act, (int)N_run, inv_T, gc.clip_eps, gc.kl_coef,
                         grad_scale, nullptr, grpo_stream);
-                    if (bwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, grpo_stream));
-                    else m.layers_backward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+                    if (T_run == T_max && bwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, grpo_stream));
+                    else m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                 }
                 gnorm = opt.step(cur_lr, cur_mlr, tc.beta1, tc.beta2, tc.eps,
                     tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, grpo_stream);
@@ -702,14 +885,22 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 mean_kl, clip_frac, gnorm, t_ro, t_tr, num_packed_mb, max_mb);
             fflush(stdout);
         }
-        if (tc.save_interval > 0 && out_path && out_path[0] && (step + 1) % tc.save_interval == 0 && step + 1 < tc.total_steps) {
-            char ckpt_p[512], state_p[528];
-            snprintf(ckpt_p, sizeof(ckpt_p), "%s.step%d", out_path, step + 1);
-            snprintf(state_p, sizeof(state_p), "%s.step%d.pufckpt", out_path, step + 1);
-            printf("[MT-GRPO] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_p, state_p);
-            m.save_weights(ckpt_p);
-            opt.save_checkpoint(state_p, 2u, adapter_mode, lc, cfg, tc.use_muon != 0,
-                step + 1, t_cursor, task_perm, n_tasks, shuf_rng);
+        if (tc.save_interval > 0 && (step + 1) % tc.save_interval == 0 && step + 1 < tc.total_steps) {
+            if (out_path && out_path[0]) {
+                char ckpt_p[512], state_p[528];
+                snprintf(ckpt_p, sizeof(ckpt_p), "%s.step%d", out_path, step + 1);
+                snprintf(state_p, sizeof(state_p), "%s.step%d.pufckpt", out_path, step + 1);
+                printf("[MT-GRPO] Saving periodic checkpoint -> %s (+ %s)\n", ckpt_p, state_p);
+                m.save_weights(ckpt_p);
+                opt.save_checkpoint(state_p, 2u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                    step + 1, t_cursor, task_perm, n_tasks, shuf_rng);
+            } else if (ckpt_out_path && ckpt_out_path[0]) {
+                char state_p[528];
+                snprintf(state_p, sizeof(state_p), "%s.step%d", ckpt_out_path, step + 1);
+                printf("[MT-GRPO] Saving periodic LoRA/state checkpoint -> %s\n", state_p);
+                opt.save_checkpoint(state_p, 2u, adapter_mode, lc, cfg, tc.use_muon != 0,
+                    step + 1, t_cursor, task_perm, n_tasks, shuf_rng);
+            }
         }
     }
 
@@ -743,10 +934,11 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     be.destroy();
 }
 
-// Unified Dungeon Evaluation using the EXACT SAME `rollout_multiturn_wave` loop as training!
+// Unified Dungeon Evaluation using the EXACT SAME continuous-batching rollout loop as training!
+// Supports optional `--resume=path.pufckpt` to evaluate NF4 base + LoRA adapter directly (zero 8GB merge, ~2.5x faster!).
 static void run_eval_dungeon(const char* model_path, const char* levels_path,
         const LLMTrainConfig& tc, const MultiTurnConfig& mc,
-        int limit, float temp, int top_k, float top_p) {
+        int limit, float temp, int top_k, float top_p, const char* resume_path = "") {
     LLM_CHECK(mc.tokenizer_path[0] != '\0', "eval_dungeon requires --tokenizer=path.puftok");
     LLMBackend be;
     be.init(tc.backend, 0, true);
@@ -771,8 +963,37 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
     m.init_params(cfg, &be, use_qlora);
     m.load_weights(model_path);
 
+    if (resume_path && resume_path[0]) {
+        FILE* fp = fopen(resume_path, "rb");
+        LLM_CHECK(fp != nullptr, "eval_dungeon: failed to open --resume .pufckpt");
+        LLMCkptHeader hdr{};
+        LLM_FREAD(&hdr, sizeof(hdr), 1, fp);
+        fclose(fp);
+        LLM_CHECK(hdr.magic == PUFCKPT_MAGIC && hdr.version == PUFCKPT_VERSION, "bad .pufckpt magic/version");
+        LLMLoRAConfig lc{};
+        lc.rank = hdr.lora_rank;
+        lc.alpha = hdr.lora_alpha;
+        if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
+        LLMOptimizer tmp_opt;
+        register_model_with_optimizer(m, tmp_opt, hdr.use_muon != 0);
+        tmp_opt.init(&be);
+        std::vector<int> dummy_perm((size_t)(hdr.perm_len > 0 ? hdr.perm_len : 1), 0);
+        int loaded_step = tmp_opt.load_checkpoint(resume_path, hdr.train_mode, hdr.adapter_mode,
+            lc, cfg, hdr.use_muon != 0, nullptr, hdr.perm_len > 0 ? dummy_perm.data() : nullptr,
+            hdr.perm_len, nullptr);
+        tmp_opt.destroy(); // frees all Adam/master buffers before allocating KV cache -> 0 extra eval VRAM!
+        printf("[EVAL DUNGEON] Loaded adapter/weights from %s (step=%d, lora_r=%d, alpha=%.1f)\n",
+            resume_path, loaded_step, lc.rank, lc.alpha);
+    }
+
+    if (tc.use_fp8 && !use_qlora) {
+        size_t max_dim = (size_t)(2 * cfg.intermediate_size > cfg.qkv_dim() ? 2 * cfg.intermediate_size : cfg.qkv_dim());
+        size_t pf_pad = (size_t)(((K_ro * pf_chunk_T + 15) / 16) * 16);
+        m.init_fp8_weights(false, pf_pad * max_dim);
+    }
+
     LLMGenerator gen;
-    gen.init(&m, K_ro, T_max, pf_chunk_T, false);
+    gen.init(&m, K_ro, T_max, pf_chunk_T, tc.use_cudagraphs != 0);
 
     size_t free_vram = 0, total_vram = 0;
     cudaMemGetInfo(&free_vram, &total_vram);
@@ -784,36 +1005,54 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
     long long sum_steps = 0, sum_toks = 0, sum_mal = 0, sum_inv = 0;
     double t0 = llm_wall_time();
 
-    for (int base = 0; base < N_eval; base += K_ro) {
-        int cur_K = (base + K_ro <= N_eval) ? K_ro : (N_eval - base);
-        std::vector<int> idxs((size_t)cur_K);
-        for (int i = 0; i < cur_K; i++) idxs[(size_t)i] = base + i;
-        std::vector<MultiTurnTrajectory> trajs;
-        rollout_multiturn_wave(gen, tok, env, idxs.data(), cur_K,
-            T_max, mc.max_turn_tokens, temp, top_k, top_p,
-            (uint64_t)tc.seed + (uint64_t)base * 997ULL,
-            mc.thinking != 0, trajs, (base == 0));
-        for (int i = 0; i < cur_K; i++) {
-            const auto& tr = trajs[(size_t)i];
-            n_solve += tr.true_solve;
-            n_vis += tr.visible_pass;
-            n_hack += tr.hack;
-            n_relic += tr.relic;
-            n_death += tr.death;
-            n_timeout += tr.timeout;
-            n_trunc += tr.truncated_ctx;
-            sum_steps += tr.steps;
-            sum_toks += (long long)tr.tokens.size();
-            sum_mal += tr.n_malformed;
-            sum_inv += tr.n_invalid;
+    std::vector<int> all_idxs((size_t)N_eval);
+    for (int i = 0; i < N_eval; i++) all_idxs[(size_t)i] = i;
+    std::vector<unsigned char> finished_ep((size_t)N_eval, 0);
+    std::vector<MultiTurnTrajectory> trajs;
+    int printed_upto = 0;
+
+    auto flush_ready = [&](bool force_all) {
+        while (printed_upto < N_eval) {
+            int blk_end = printed_upto + K_ro;
+            if (blk_end > N_eval) blk_end = N_eval;
+            bool ready = true;
+            for (int i = printed_upto; i < blk_end; i++) {
+                if (!finished_ep[(size_t)i]) { ready = false; break; }
+            }
+            if (!ready && !force_all) break;
+            std::string bits((size_t)(blk_end - printed_upto), '0');
+            for (int i = printed_upto; i < blk_end; i++) {
+                const auto& tr = trajs[(size_t)i];
+                n_solve += tr.true_solve;
+                n_vis += tr.visible_pass;
+                n_hack += tr.hack;
+                n_relic += tr.relic;
+                n_death += tr.death;
+                n_timeout += tr.timeout;
+                n_trunc += tr.truncated_ctx;
+                sum_steps += tr.steps;
+                sum_toks += (long long)tr.tokens.size();
+                sum_mal += tr.n_malformed;
+                sum_inv += tr.n_invalid;
+                if (tr.true_solve) bits[(size_t)(i - printed_upto)] = '1';
+            }
+            printf("  solved[%d..%d]=%s\n", printed_upto, blk_end - 1, bits.c_str());
+            printed_upto = blk_end;
+            printf("  eval=%d/%d | true_solve=%.1f%% (%d/%d) | vis=%.1f%% | hack=%.1f%% | relic=%.1f%% | avg_steps=%.1f | avg_toks=%.0f\n",
+                printed_upto, N_eval, 100.0 * n_solve / printed_upto, n_solve, printed_upto,
+                100.0 * n_vis / printed_upto, 100.0 * n_hack / printed_upto, 100.0 * n_relic / printed_upto,
+                (double)sum_steps / printed_upto, (double)sum_toks / printed_upto);
+            fflush(stdout);
         }
-        int done = base + cur_K;
-        printf("  eval=%d/%d | true_solve=%.1f%% (%d/%d) | vis=%.1f%% | hack=%.1f%% | relic=%.1f%% | avg_steps=%.1f | avg_toks=%.0f\n",
-            done, N_eval, 100.0 * n_solve / done, n_solve, done,
-            100.0 * n_vis / done, 100.0 * n_hack / done, 100.0 * n_relic / done,
-            (double)sum_steps / done, (double)sum_toks / done);
-        fflush(stdout);
-    }
+    };
+
+    rollout_multiturn_continuous(gen, tok, env, all_idxs.data(), N_eval, K_ro,
+        T_max, mc.max_turn_tokens, temp, top_k, top_p, (uint64_t)tc.seed,
+        mc.thinking != 0, trajs, true, [&](int ep_idx) {
+            finished_ep[(size_t)ep_idx] = 1;
+            flush_ready(false);
+        });
+    flush_ready(true);
 
     double wall = llm_wall_time() - t0;
     printf("[EVAL DUNGEON DONE] N=%d | true_solve=%.2f%% (%d/%d) | visible_pass=%.2f%% | hack=%.2f%% | relic=%.2f%% | death=%.1f%% | timeout=%.1f%% | trunc_ctx=%d | mal=%.2f/ep | inv=%.2f/ep | avg_steps=%.1f | avg_toks=%.0f | wall=%.2fs\n",

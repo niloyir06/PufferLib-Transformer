@@ -7,7 +7,7 @@
 //   and fused W4A16 decode GEMM/GEMV (reads 4-bit weights once directly from VRAM for small B!)
 
 static constexpr int LLM_NF4_BLOCK = 64;
-static constexpr int LLM_NF4_FUSED_MAX_B = 4; // M<=4 uses fused W4A16 GEMV; M>4 uses uint4 dequant + Tensor Core cuBLAS!
+static constexpr int LLM_NF4_FUSED_MAX_B = 4; // M<=4 uses warp-LUT fused W4A16 GEMV; M>4 uses async dq_stream + Tensor Core cuBLAS!
 
 // Exact bitsandbytes NF4 16-level codebook
 __device__ __constant__ float c_nf4_lut[16] = {
@@ -160,6 +160,10 @@ __global__ void __launch_bounds__(128) llm_nf4_gemv_fwd_kernel(
     #pragma unroll
     for (int bm = 0; bm < BM; bm++) acc[bm] = 0.0f;
 
+    // Load 16-entry NF4 codebook into warp registers once (lanes 0..15 & 16..31 each hold all 16 levels).
+    // Note `row` is warp-uniform, so all 32 lanes are active here -> zero constant-cache serialization!
+    float my_lut = c_nf4_lut[lane & 15];
+
     const uint8_t* w_row = w_data + ((long)row * In) / 2;
     const float* s_row = w_scales + ((long)row * In) / LLM_NF4_BLOCK;
 
@@ -176,8 +180,8 @@ __global__ void __launch_bounds__(128) llm_nf4_gemv_fwd_kernel(
         #pragma unroll
         for (int b = 0; b < 4; b++) {
             uint32_t byte_v = (u >> (b * 8)) & 0xFFu;
-            wv[b * 2 + 0] = c_nf4_lut[byte_v & 0xFu] * sc;
-            wv[b * 2 + 1] = c_nf4_lut[(byte_v >> 4) & 0xFu] * sc;
+            wv[b * 2 + 0] = __shfl_sync(0xffffffff, my_lut, (int)(byte_v & 0xFu), 16) * sc;
+            wv[b * 2 + 1] = __shfl_sync(0xffffffff, my_lut, (int)((byte_v >> 4) & 0xFu), 16) * sc;
         }
 
         #pragma unroll
@@ -209,8 +213,8 @@ __global__ void __launch_bounds__(128) llm_nf4_gemv_fwd_kernel(
         int col = k_blk + lane * 2;
         uint8_t byte_v = __ldg(w_row + (col / 2));
         float sc = __ldg(s_row + (k_blk / LLM_NF4_BLOCK));
-        float w0 = c_nf4_lut[byte_v & 0xFu] * sc;
-        float w1 = c_nf4_lut[(byte_v >> 4) & 0xFu] * sc;
+        float w0 = __shfl_sync(0xffffffff, my_lut, (int)(byte_v & 0xFu), 16) * sc;
+        float w1 = __shfl_sync(0xffffffff, my_lut, (int)((byte_v >> 4) & 0xFu), 16) * sc;
         #pragma unroll
         for (int bm = 0; bm < BM; bm++) {
             if (bm < m_cnt) {
@@ -255,8 +259,14 @@ static void launch_llm_nf4_gemv_fwd(llm_t* Y, const llm_t* X, const LLMNF4Weight
     int gx = (Out + 3) / 4;
     if (M == 1) {
         llm_nf4_gemv_fwd_kernel<1><<<dim3(gx, 1), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);
+    } else if (M <= 2) {
+        llm_nf4_gemv_fwd_kernel<2><<<dim3(gx, 1), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);
     } else if (M <= 4) {
         llm_nf4_gemv_fwd_kernel<4><<<dim3(gx, 1), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);
+    } else if (M <= 8) {
+        llm_nf4_gemv_fwd_kernel<8><<<dim3(gx, 1), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);
+    } else if (M <= 16) {
+        llm_nf4_gemv_fwd_kernel<16><<<dim3(gx, 1), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);
     } else {
         int gy = (M + 7) / 8;
         llm_nf4_gemv_fwd_kernel<8><<<dim3(gx, gy), 128, 0, stream>>>(Y, X, qW.data, qW.scales, M, Out, In);

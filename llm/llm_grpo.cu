@@ -334,7 +334,7 @@ __global__ void llm_grpo_chunk_bwd_kernel(
         float cur_lp = __bfloat162float(row[tgt]) * inv_T - lse_nat;
 
         float a = adv[r];
-        float olp = old_lp[r];
+        float olp = old_lp ? old_lp[r] : cur_lp;
         float log_ratio = fminf(fmaxf(cur_lp - olp, -10.0f), 10.0f);
         float ratio = __expf(log_ratio);
         bool clipped = (a > 0.0f && ratio > 1.0f + clip_eps) || (a < 0.0f && ratio < 1.0f - clip_eps);
@@ -391,7 +391,7 @@ __global__ void llm_grpo_chunk_bwd_kernel(
     float cur_lp = llm_to_f32(row[tgt]) * inv_T - lse;
 
     float a = adv[r];
-    float olp = old_lp[r];
+    float olp = old_lp ? old_lp[r] : cur_lp;
     float log_ratio = fminf(fmaxf(cur_lp - olp, -10.0f), 10.0f);
     float ratio = __expf(log_ratio);
     bool clipped = (a > 0.0f && ratio > 1.0f + clip_eps) || (a < 0.0f && ratio < 1.0f - clip_eps);
@@ -467,7 +467,7 @@ static void model_lm_head_grpo_bwd_active(LLMModel& m,
         m.be->linear_fwd(m.act_h_chunk, m.lm_head, m.logits_chunk, cn, V, H, stream);
         llm_grpo_chunk_bwd_kernel<<<cn, 512, 0, stream>>>(
             m.logits_chunk, active_tgt_d + c, active_msk_d ? (active_msk_d + c) : nullptr,
-            old_lp_d + c, ref_lp_d ? (ref_lp_d + c) : nullptr, adv_d + c, metrics_d,
+            old_lp_d ? (old_lp_d + c) : nullptr, ref_lp_d ? (ref_lp_d + c) : nullptr, adv_d + c, metrics_d,
             cn, V, inv_T, clip_eps, kl_coef, grad_scale_val, grad_scale_d);
         m.be->linear_bwd_dx(m.logits_chunk, m.lm_head, m.act_dh_chunk, cn, V, H, stream);
         llm_scatter_rows_kernel<<<cn, 256, 0, stream>>>(m.tmp_h, m.act_dh_chunk, active_idx_d + c, cn, H);
@@ -636,7 +636,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     cudaGraphExec_t grpo_fwd_layers_exec = nullptr;
     cudaGraphExec_t grpo_ref_layers_exec = nullptr;
     cudaGraphExec_t grpo_bwd_layers_exec = nullptr;
-    if (tc.use_cudagraphs != 0 && !(m.use_fp8 && m.fp8_ctx.hw_fp8)) {
+    if (tc.use_cudagraphs != 0) {
         // 1. Live-policy layers forward graph
         m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
@@ -867,25 +867,28 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         }
 
         double t_tr0 = llm_wall_time();
-        // 4a. Compute exact old_lp using split-graph layers + active-token lm_head (epoch-0 ratio == 1.0000!)
-        for (int mb = 0; mb < num_packed_mb; mb++) {
-            int n_act = mb_act_cnt[mb];
-            if (n_act == 0) continue;
-            size_t off = (size_t)mb * N_mb;
-            int aoff = mb_act_off[mb];
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-            LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-            if (grpo_fwd_layers_exec) {
-                LLM_CUDA_CHECK(cudaGraphLaunch(grpo_fwd_layers_exec, grpo_stream));
-            } else {
-                m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
+        // 4a. Compute exact old_lp ONLY when grpo_epochs > 1 (at ep=1 weights haven't changed -> ratio==1.0000 identically!)
+        bool need_old_lp = (gc.grpo_epochs > 1);
+        if (need_old_lp) {
+            for (int mb = 0; mb < num_packed_mb; mb++) {
+                int n_act = mb_act_cnt[mb];
+                if (n_act == 0) continue;
+                size_t off = (size_t)mb * N_mb;
+                int aoff = mb_act_off[mb];
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                if (grpo_fwd_layers_exec) {
+                    LLM_CUDA_CHECK(cudaGraphLaunch(grpo_fwd_layers_exec, grpo_stream));
+                } else {
+                    m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
+                }
+                model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
+                    d_olp_all + aoff, n_act, inv_T, grpo_stream);
             }
-            model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                d_olp_all + aoff, n_act, inv_T, grpo_stream);
         }
 
         // 4b. Reference policy logprobs (LoRA: bypass_lora; Full: frozen ref_param_base for BOTH layers & lm_head!)
@@ -943,7 +946,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
                     m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
                 }
                 model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                    d_olp_all + aoff, d_ref_all ? (d_ref_all + aoff) : nullptr,
+                    need_old_lp ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
                     d_act_adv, d_metrics, n_act, (int)N_mb, inv_T, gc.clip_eps, gc.kl_coef,
                     grad_scale, nullptr, grpo_stream);
                 if (grpo_bwd_layers_exec) {

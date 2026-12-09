@@ -25,6 +25,9 @@ struct LLMLayerWeights {
     LLMNF4Weight q_o;
     LLMNF4Weight q_gate_up;
     LLMNF4Weight q_down;
+    // Pre-quantized FP8 E4M3 base weights & transposed twins (populated when is_fp8_lora == true)
+    LLMFP8Weight fp8_qkv, fp8_o, fp8_gate_up, fp8_down;
+    LLMFP8Weight fp8_qkv_T, fp8_o_T, fp8_gate_up_T, fp8_down_T;
 };
 
 struct LLMLayerGrads {
@@ -93,8 +96,10 @@ struct LLMModel {
 
     // Parameters
     LLMAllocator param_alloc;
+    LLMAllocator fp8_w_alloc;
     bool is_qlora = false;
     bool use_fp8 = false;
+    bool is_fp8_lora = false;
     LLMFP8Context fp8_ctx;
     llm_t* q_dequant_buf[2] = {nullptr, nullptr}; // Double-buffered BF16/FP32 dequant scratch in QLoRA mode
     size_t q_dequant_elems = 0;
@@ -250,11 +255,14 @@ struct LLMModel {
         LLM_CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev_dq_ready[slot], 0));
     }
 
-    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, FP8 E4M3, or 4-bit NF4
+    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, pre-quantized FP8 LoRA, dynamic FP8, or 4-bit NF4
     void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
-            int M, int Out, int In, cudaStream_t stream) const {
+            int M, int Out, int In, cudaStream_t stream,
+            const LLMFP8Weight* fW = nullptr, int y_row_cap = 0) const {
         if (!is_qlora) {
-            if (use_fp8) {
+            if (is_fp8_lora && fW && fW->data) {
+                fp8_ctx.linear_prequant(be, X, *fW, Y, M, Out, In, stream, y_row_cap);
+            } else if (use_fp8) {
                 fp8_ctx.linear_fwd_fp8(be, X, W, Y, M, Out, In, stream);
             } else {
                 be->linear_fwd(X, W, Y, M, Out, In, stream);
@@ -281,13 +289,72 @@ struct LLMModel {
     }
 
     void weight_linear_bwd_dx(const llm_t* dY, const llm_t* W, const LLMNF4Weight& qW, llm_t* dX,
-            int M, int Out, int In, cudaStream_t stream) const {
+            int M, int Out, int In, cudaStream_t stream,
+            const LLMFP8Weight* fW_T = nullptr) const {
         if (!is_qlora) {
-            be->linear_bwd_dx(dY, W, dX, M, Out, In, stream);
+            if (is_fp8_lora && fW_T && fW_T->data) {
+                // dX (M, In) = dY (M, Out) @ W(Out, In) = dY @ (W^T(In, Out))^T -> TN FP8 Tensor Cores!
+                fp8_ctx.linear_prequant(be, dY, *fW_T, dX, M, In, Out, stream);
+            } else {
+                be->linear_bwd_dx(dY, W, dX, M, Out, In, stream);
+            }
             return;
         }
         launch_llm_nf4_dequant(q_dequant_buf[0], qW, stream);
         be->linear_bwd_dx(dY, q_dequant_buf[0], dX, M, Out, In, stream);
+    }
+
+    // Pre-quantize all frozen base linear layers to FP8 E4M3 ONCE (+ optional transposed W^T for TN backward dX!).
+    void init_fp8_weights(bool need_backward_T, size_t min_act_elems = 0) {
+        if (is_qlora || is_fp8_lora) return;
+        int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
+        int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim();
+        size_t max_w = (size_t)qkv_dim * H;
+        if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
+        if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
+        if ((size_t)H * F > max_w) max_w = (size_t)H * F;
+
+        if (fp8_ctx.cap_a == 0) {
+            size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
+            size_t act_cap = min_act_elems > 0 ? min_act_elems : ((size_t)4096 * max_dim);
+            fp8_ctx.init(be, act_cap, max_w);
+        }
+
+        auto reg_pair = [&](LLMFP8Weight& fW, LLMFP8Weight& fW_T, int rows, int cols) {
+            fW.rows = rows; fW.cols = cols;
+            fp8_w_alloc.reg(&fW.data, (size_t)rows * cols);
+            fp8_w_alloc.reg(&fW.scale, 1);
+            if (need_backward_T) {
+                fW_T.rows = cols; fW_T.cols = rows;
+                fp8_w_alloc.reg(&fW_T.data, (size_t)rows * cols);
+            }
+        };
+        for (int l = 0; l < L; l++) {
+            reg_pair(layers[l].fp8_qkv,     layers[l].fp8_qkv_T,     qkv_dim, H);
+            reg_pair(layers[l].fp8_o,       layers[l].fp8_o_T,       H,       q_dim);
+            reg_pair(layers[l].fp8_gate_up, layers[l].fp8_gate_up_T, 2 * F,   H);
+            reg_pair(layers[l].fp8_down,    layers[l].fp8_down_T,    H,       F);
+        }
+        fp8_w_alloc.allocate(true);
+        for (int l = 0; l < L; l++) {
+            if (need_backward_T) {
+                layers[l].fp8_qkv_T.scale     = layers[l].fp8_qkv.scale;
+                layers[l].fp8_o_T.scale       = layers[l].fp8_o.scale;
+                layers[l].fp8_gate_up_T.scale = layers[l].fp8_gate_up.scale;
+                layers[l].fp8_down_T.scale    = layers[l].fp8_down.scale;
+            }
+            LLMFP8Context::quantize_weight_pair(layers[l].fp8_qkv, need_backward_T ? &layers[l].fp8_qkv_T : nullptr,
+                layers[l].w_qkv, qkv_dim, H, 0);
+            LLMFP8Context::quantize_weight_pair(layers[l].fp8_o, need_backward_T ? &layers[l].fp8_o_T : nullptr,
+                layers[l].w_o, H, q_dim, 0);
+            LLMFP8Context::quantize_weight_pair(layers[l].fp8_gate_up, need_backward_T ? &layers[l].fp8_gate_up_T : nullptr,
+                layers[l].w_gate_up, 2 * F, H, 0);
+            LLMFP8Context::quantize_weight_pair(layers[l].fp8_down, need_backward_T ? &layers[l].fp8_down_T : nullptr,
+                layers[l].w_down, H, F, 0);
+        }
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        use_fp8 = true;
+        is_fp8_lora = true;
     }
 
     // Rebase all parameter pointers to an alternate contiguous weight buffer (e.g. frozen ref policy in full-weight GRPO!)
@@ -410,13 +477,18 @@ struct LLMModel {
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
         size_t N = (size_t)B * T;
         if (enable_fp8 && !is_qlora) {
-            size_t max_act = N * (size_t)(F > H ? (F > q_dim ? F : q_dim) : (H > q_dim ? H : q_dim));
+            size_t N_pad = ((N + 15) / 16) * 16;
+            size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
+            size_t max_act = (N_pad > 4096 ? N_pad : (size_t)4096) * max_dim;
             size_t max_w = (size_t)qkv_dim * H;
             if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
             if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
             if ((size_t)H * F > max_w) max_w = (size_t)H * F;
             fp8_ctx.init(be, max_act, max_w);
             use_fp8 = true;
+            if (lora_cfg.enabled()) {
+                init_fp8_weights(true, max_act);
+            }
         }
 
         if (alloc_full_grads) {
@@ -479,7 +551,7 @@ struct LLMModel {
             size_t opt_est_bytes = lora_cfg.enabled()
                 ? (lora_param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull))
                 : (param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull));
-            size_t safety_bytes = 1200ull * 1024ull * 1024ull; // 1.2 GB headroom for cuBLAS/graphs/OS
+            size_t safety_bytes = 2200ull * 1024ull * 1024ull; // 2.2 GB headroom (avoids WDDM/WSL2 paging!)
             size_t overhead = fixed_act_bytes + opt_est_bytes + safety_bytes + extra_reserve_bytes;
             size_t avail = (free_vram > overhead) ? (free_vram - overhead) : 0;
             if ((size_t)L * bytes_per_layer_act <= avail) {
@@ -950,7 +1022,7 @@ struct LLMModel {
             nf4_prefetch(1, w.q_o, stream); // overlaps q_o dequant with QKV GEMM + LoRA + QKV prep + FA2!
             be->linear_fwd(a.u1, q_dequant_buf[0], a.qkv, N, qkv_dim, H, stream);
         } else {
-            weight_linear_fwd(a.u1, w.w_qkv, w.q_qkv, a.qkv, N, qkv_dim, H, stream);
+            weight_linear_fwd(a.u1, w.w_qkv, w.q_qkv, a.qkv, N, qkv_dim, H, stream, &w.fp8_qkv);
         }
         if (do_lora) {
             lora_qkv_fwd(a.u1, lora[l], a.lora_h_qkv, a.qkv, N, H, q_dim, kv_dim, stream);
@@ -999,7 +1071,7 @@ struct LLMModel {
             nf4_prefetch(0, w.q_gate_up, stream); // overlaps q_gate_up dequant with O GEMM + LoRA + AddRMSNorm!
             be->linear_fwd(a.o_flat, q_dequant_buf[1], tmp_h, N, H, q_dim, stream);
         } else {
-            weight_linear_fwd(a.o_flat, w.w_o, w.q_o, tmp_h, N, H, q_dim, stream);
+            weight_linear_fwd(a.o_flat, w.w_o, w.q_o, tmp_h, N, H, q_dim, stream, &w.fp8_o);
         }
         if (do_lora) {
             lora_single_fwd(a.o_flat, lora[l].Ao, lora[l].Bo, a.lora_h_o, tmp_h, N, H, q_dim, H, 0, stream);
@@ -1012,7 +1084,7 @@ struct LLMModel {
             nf4_prefetch(1, w.q_down, stream); // overlaps q_down dequant with GateUp GEMM + LoRA + SwiGLU!
             be->linear_fwd(a.u2, q_dequant_buf[0], a.ffn_pre, N, 2 * F, H, stream);
         } else {
-            weight_linear_fwd(a.u2, w.w_gate_up, w.q_gate_up, a.ffn_pre, N, 2 * F, H, stream);
+            weight_linear_fwd(a.u2, w.w_gate_up, w.q_gate_up, a.ffn_pre, N, 2 * F, H, stream, &w.fp8_gate_up);
         }
         if (do_lora) {
             lora_gu_fwd(a.u2, lora[l], a.lora_h_gu, a.ffn_pre, N, H, F, stream);
@@ -1024,7 +1096,7 @@ struct LLMModel {
             if (next_q_qkv) nf4_prefetch(0, *next_q_qkv, stream); // overlaps next layer q_qkv with Down GEMM + Add!
             be->linear_fwd(a.ffn_act, q_dequant_buf[1], tmp_h, N, H, F, stream);
         } else {
-            weight_linear_fwd(a.ffn_act, w.w_down, w.q_down, tmp_h, N, H, F, stream);
+            weight_linear_fwd(a.ffn_act, w.w_down, w.q_down, tmp_h, N, H, F, stream, &w.fp8_down);
         }
         if (do_lora) {
             lora_single_fwd(a.ffn_act, lora[l].Ad, lora[l].Bd, a.lora_h_d, tmp_h, N, H, F, H, 0, stream);
@@ -1138,7 +1210,7 @@ struct LLMModel {
                 nf4_prefetch(0, w.q_gate_up, stream); // overlaps q_gate_up with Down bwd_dx + LoRA d + SwiGLU bwd!
                 be->linear_bwd_dx(g_cur, q_dequant_buf[1], d_ffn_act, N, H, F, stream);
             } else {
-                weight_linear_bwd_dx(g_cur, w.w_down, w.q_down, d_ffn_act, N, H, F, stream);
+                weight_linear_bwd_dx(g_cur, w.w_down, w.q_down, d_ffn_act, N, H, F, stream, &w.fp8_down_T);
             }
             if (do_lora) {
                 lora_single_bwd(g_cur, a.ffn_act, a.lora_h_d, lora[l].Ad, lora[l].Bd,
@@ -1153,7 +1225,7 @@ struct LLMModel {
                 nf4_prefetch(1, w.q_o, stream); // overlaps q_o with GateUp bwd_dx + LoRA gu + RMSNorm2 bwd!
                 be->linear_bwd_dx(d_ffn_pre, q_dequant_buf[0], tmp_h, N, 2 * F, H, stream);
             } else {
-                weight_linear_bwd_dx(d_ffn_pre, w.w_gate_up, w.q_gate_up, tmp_h, N, 2 * F, H, stream);
+                weight_linear_bwd_dx(d_ffn_pre, w.w_gate_up, w.q_gate_up, tmp_h, N, 2 * F, H, stream, &w.fp8_gate_up_T);
             }
             if (do_lora) {
                 lora_gu_bwd(d_ffn_pre, a.u2, a.lora_h_gu, lora[l], lora_grads[l], tmp_h, dtmp_gu, N, H, F, stream);
@@ -1169,7 +1241,7 @@ struct LLMModel {
                 if (need_dx_in) nf4_prefetch(0, w.q_qkv, stream); // overlaps q_qkv with O bwd_dx + LoRA o + FA2 bwd + QKV prep bwd!
                 be->linear_bwd_dx(d_x_mid, q_dequant_buf[1], tmp_qdim, N, H, q_dim, stream);
             } else {
-                weight_linear_bwd_dx(d_x_mid, w.w_o, w.q_o, tmp_qdim, N, H, q_dim, stream);
+                weight_linear_bwd_dx(d_x_mid, w.w_o, w.q_o, tmp_qdim, N, H, q_dim, stream, &w.fp8_o_T);
             }
             if (do_lora) {
                 lora_single_bwd(d_x_mid, a.o_flat, a.lora_h_o, lora[l].Ao, lora[l].Bo,
@@ -1236,7 +1308,7 @@ struct LLMModel {
                     }
                     be->linear_bwd_dx(d_qkv, q_dequant_buf[0], tmp_h, N, qkv_dim, H, stream);
                 } else {
-                    weight_linear_bwd_dx(d_qkv, w.w_qkv, w.q_qkv, tmp_h, N, qkv_dim, H, stream);
+                    weight_linear_bwd_dx(d_qkv, w.w_qkv, w.q_qkv, tmp_h, N, qkv_dim, H, stream, &w.fp8_qkv_T);
                 }
             }
             if (do_lora) {
@@ -1310,6 +1382,7 @@ struct LLMModel {
         }
         if (dq_stream) { cudaStreamDestroy(dq_stream); dq_stream = nullptr; }
         fp8_ctx.free_all();
+        fp8_w_alloc.free_all();
         act_alloc.free_all();
         grad_alloc.free_all();
         lora_grad_alloc.free_all();
