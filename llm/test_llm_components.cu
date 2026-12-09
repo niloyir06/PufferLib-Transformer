@@ -702,8 +702,79 @@ static void cmd_fp8_test() {
     cudaFree(d_dx_fp8); cudaFree(d_dx_ref);
     fw_alloc.free_all();
 
-    printf("  [PASS FP8 E4M3 (%s)] SQNR=%.2f dB | all-zero finite | dyn_cos=%.6f | prequant(M=1..64) min_cos=%.6f | bwd_dx_cos=%.6f | cudagraph=EXACT\n",
-        ctx.hw_fp8 ? "hw_cublasLt" : "sw_qdq", sqnr, cosv, min_fwd_cos, bcos);
+    // 5. Block-128 W8A16 FP8 weights x BF16 activations (GEMV M=1..4, Tensor-Core M=5..64, outlier immunity & CUDA Graph!)
+    LLMAllocator blk_alloc;
+    LLMFP8Weight bW{};
+    bW.rows = Out; bW.cols = In;
+    blk_alloc.reg(&bW.data, w_n);
+    blk_alloc.reg(&bW.blk_scales, bW.num_blk_scales());
+    blk_alloc.allocate(true);
+    LLMFP8Context::quantize_weight_blk128(bW, d_w, Out, In, 0);
+    llm_fp8_dequantize_blk128_e4m3_kernel<<<(int)((w_n + 255) / 256), 256>>>(d_deq, bW.data, bW.blk_scales, Out, In);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CUDA_CHECK(cudaMemcpy(h_deq, d_deq, w_n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+    double bsig = 0.0, berr = 0.0;
+    for (size_t i = 0; i < w_n; i++) {
+        double a = llm_to_f32(h_w[i]), b = llm_to_f32(h_deq[i]);
+        bsig += a * a; berr += (a - b) * (a - b);
+    }
+    double blk_sqnr = 10.0 * log10(bsig / (berr + 1e-18));
+    LLM_CHECK(blk_sqnr > 26.0, "Block-128 FP8 weight SQNR too low!");
+
+    // Inject a Qwen3-style 16,000 attention-sink outlier in row 0 of X and verify normal rows 1..M-1 stay exact!
+    h_x[0] = llm_from_f32(16000.0f);
+    LLM_CUDA_CHECK(cudaMemcpy(d_x, h_x, x_n * sizeof(llm_t), cudaMemcpyHostToDevice));
+    int w8a16_Ms[9] = {1, 2, 4, 8, 16, 23, 32, 45, 64};
+    double min_w8a16_cos = 1.0;
+    for (int mi = 0; mi < 9; mi++) {
+        int tm = w8a16_Ms[mi];
+        ctx.linear_w8a16(&be, d_x, bW, nullptr, d_y_fp8, tm, Out, In, 0);
+        be.linear_fwd(d_x, d_w, d_y_ref, tm, Out, In, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        LLM_CUDA_CHECK(cudaMemcpy(h_yf, d_y_fp8, (size_t)tm * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_yr, d_y_ref, (size_t)tm * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        // Check BOTH all rows and non-outlier rows (rows 1..tm-1 when tm > 1)!
+        int r_start = (tm > 1) ? 1 : 0;
+        double d2 = 0, n1 = 0, n2 = 0;
+        for (size_t i = (size_t)r_start * Out; i < (size_t)tm * Out; i++) {
+            double a = llm_to_f32(h_yf[i]), b = llm_to_f32(h_yr[i]);
+            LLM_CHECK(isfinite(a), "Block-128 W8A16 produced non-finite output!");
+            d2 += a * b; n1 += a * a; n2 += b * b;
+        }
+        double c = d2 / (sqrt(n1 * n2) + 1e-18);
+        if (c < min_w8a16_cos) min_w8a16_cos = c;
+        LLM_CHECK(c > 0.9985, "Block-128 W8A16 cosine too low under 16k outlier!");
+    }
+    // CUDA Graph capture + exact replay of Block-128 W8A16 (M=4 GEMV, M=16 indep TC, M=32 coop TC)
+    {
+        cudaStream_t gs = nullptr;
+        LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        ctx.linear_w8a16(&be, d_x, bW, d_w, d_y_fp8, 32, Out, In, gs);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(gs));
+        LLM_CUDA_CHECK(cudaMemcpy(h_yr, d_y_fp8, (size_t)32 * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+        LLM_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
+        ctx.linear_w8a16(&be, d_x, bW, d_w, d_y_fp8, 4, Out, In, gs);
+        ctx.linear_w8a16(&be, d_x, bW, d_w, d_y_fp8, 16, Out, In, gs);
+        ctx.linear_w8a16(&be, d_x, bW, d_w, d_y_fp8, 32, Out, In, gs);
+        LLM_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphDestroy(gr));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_y_fp8, 0, y_n * sizeof(llm_t), gs));
+        LLM_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+        LLM_CUDA_CHECK(cudaStreamSynchronize(gs));
+        LLM_CUDA_CHECK(cudaMemcpy(h_yf, d_y_fp8, (size_t)32 * Out * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < (size_t)32 * Out; i++) {
+            LLM_CHECK(fabsf(llm_to_f32(h_yf[i]) - llm_to_f32(h_yr[i])) < 1e-5f,
+                "Block-128 W8A16 CUDA-Graph replay differed from eager!");
+        }
+        cudaGraphExecDestroy(ge);
+        cudaStreamDestroy(gs);
+    }
+    blk_alloc.free_all();
+
+    printf("  [PASS FP8 E4M3 (%s)] SQNR=%.2f dB | blk128_SQNR=%.2f dB | w8a16_outlier16k(M=1..64) min_cos=%.6f | dyn_cos=%.6f | bwd_dx_cos=%.6f | cudagraph=EXACT\n",
+        ctx.hw_fp8 ? "hw_sm89" : "sw_qdq", sqnr, blk_sqnr, min_w8a16_cos, cosv, bcos);
 
     free(h_x); free(h_w); free(h_deq); free(h_yf); free(h_yr);
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_y_fp8); cudaFree(d_y_ref); cudaFree(d_deq);

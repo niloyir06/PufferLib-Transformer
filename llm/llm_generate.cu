@@ -1434,20 +1434,10 @@ struct LLMGenerator {
 
     // Host-only cublasLt FP8 plan warmup before CUDA-Graph capture (zero GPU state touched!)
     void warmup_fp8_decode_plans(int B) const {
-        if (!m->use_fp8 || !m->fp8_ctx.hw_fp8) return;
-        int B_pad = ((B + 15) / 16) * 16;
+        if (m->is_fp8_lora || !m->use_fp8 || !m->fp8_ctx.hw_fp8) return;
         const auto& c = m->cfg;
         int H = c.hidden_size, q_dim = c.q_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
-        if (m->is_fp8_lora) {
-            if (B <= LLM_FP8_FUSED_MAX_B || B_pad > max_B) return;
-            for (int l = 0; l < c.num_layers; l++) {
-                const auto& w = m->layers[l];
-                if (w.fp8_qkv.scale)     m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_qkv.scale->scale),     B_pad, qkv_dim, H);
-                if (w.fp8_o.scale)       m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_o.scale->scale),       B_pad, H, q_dim);
-                if (w.fp8_gate_up.scale) m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_gate_up.scale->scale), B_pad, 2 * F, H);
-                if (w.fp8_down.scale)    m->fp8_ctx.get_shape_plan(m->be, m->fp8_ctx.get_desc(&w.fp8_down.scale->scale),    B_pad, H, F);
-            }
-        } else if (B % 16 == 0) {
+        if (B % 16 == 0) {
             cublasLtMatmulDesc_t d = m->fp8_ctx.get_desc(&m->fp8_ctx.sc_b->scale);
             m->fp8_ctx.get_shape_plan(m->be, d, B, qkv_dim, H);
             m->fp8_ctx.get_shape_plan(m->be, d, B, H, q_dim);

@@ -255,13 +255,14 @@ struct LLMModel {
         LLM_CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev_dq_ready[slot], 0));
     }
 
-    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, pre-quantized FP8 LoRA, dynamic FP8, or 4-bit NF4
+    // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, Block-128 W8A16 FP8-LoRA, dynamic FP8, or 4-bit NF4
     void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
             int M, int Out, int In, cudaStream_t stream,
             const LLMFP8Weight* fW = nullptr, int y_row_cap = 0) const {
+        (void)y_row_cap;
         if (!is_qlora) {
             if (is_fp8_lora && fW && fW->data) {
-                fp8_ctx.linear_prequant(be, X, *fW, Y, M, Out, In, stream, y_row_cap);
+                fp8_ctx.linear_w8a16(be, X, *fW, W, Y, M, Out, In, stream);
             } else if (use_fp8) {
                 fp8_ctx.linear_fwd_fp8(be, X, W, Y, M, Out, In, stream);
             } else {
@@ -291,69 +292,48 @@ struct LLMModel {
     void weight_linear_bwd_dx(const llm_t* dY, const llm_t* W, const LLMNF4Weight& qW, llm_t* dX,
             int M, int Out, int In, cudaStream_t stream,
             const LLMFP8Weight* fW_T = nullptr) const {
+        (void)fW_T;
         if (!is_qlora) {
-            if (is_fp8_lora && fW_T && fW_T->data) {
-                // dX (M, In) = dY (M, Out) @ W(Out, In) = dY @ (W^T(In, Out))^T -> TN FP8 Tensor Cores!
-                fp8_ctx.linear_prequant(be, dY, *fW_T, dX, M, In, Out, stream);
-            } else {
-                be->linear_bwd_dx(dY, W, dX, M, Out, In, stream);
-            }
+            be->linear_bwd_dx(dY, W, dX, M, Out, In, stream);
             return;
         }
         launch_llm_nf4_dequant(q_dequant_buf[0], qW, stream);
         be->linear_bwd_dx(dY, q_dequant_buf[0], dX, M, Out, In, stream);
     }
 
-    // Pre-quantize all frozen base linear layers to FP8 E4M3 ONCE (+ optional transposed W^T for TN backward dX!).
-    void init_fp8_weights(bool need_backward_T, size_t min_act_elems = 0) {
+    // Pre-quantize all frozen base linear layers to Block-128 FP8 E4M3 ONCE for W8A16 decode/rollouts!
+    // Zero transposed W^T allocation (saves 3.6 GB VRAM on 4B models) and zero activation quantization!
+    void init_fp8_weights(bool need_backward_T = false, size_t min_act_elems = 0) {
+        (void)need_backward_T;
+        (void)min_act_elems;
         if (is_qlora || is_fp8_lora) return;
         int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim();
-        size_t max_w = (size_t)qkv_dim * H;
-        if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
-        if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
-        if ((size_t)H * F > max_w) max_w = (size_t)H * F;
+        fp8_ctx.hw_fp8 = (be->sm >= 89) && LLM_USE_BF16;
 
-        if (fp8_ctx.cap_a == 0) {
-            size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
-            size_t act_cap = min_act_elems > 0 ? min_act_elems : ((size_t)4096 * max_dim);
-            fp8_ctx.init(be, act_cap, max_w);
-        }
-
-        auto reg_pair = [&](LLMFP8Weight& fW, LLMFP8Weight& fW_T, int rows, int cols) {
+        auto reg_blk = [&](LLMFP8Weight& fW, int rows, int cols) {
             fW.rows = rows; fW.cols = cols;
-            fp8_w_alloc.reg(&fW.data, (size_t)rows * cols);
-            fp8_w_alloc.reg(&fW.scale, 1);
-            if (need_backward_T) {
-                fW_T.rows = cols; fW_T.cols = rows;
-                fp8_w_alloc.reg(&fW_T.data, (size_t)rows * cols);
+            if (cols % LLM_FP8_BLK_SIZE == 0) {
+                fp8_w_alloc.reg(&fW.data, (size_t)rows * cols);
+                fp8_w_alloc.reg(&fW.blk_scales, (size_t)rows * (size_t)(cols / LLM_FP8_BLK_SIZE));
             }
         };
         for (int l = 0; l < L; l++) {
-            reg_pair(layers[l].fp8_qkv,     layers[l].fp8_qkv_T,     qkv_dim, H);
-            reg_pair(layers[l].fp8_o,       layers[l].fp8_o_T,       H,       q_dim);
-            reg_pair(layers[l].fp8_gate_up, layers[l].fp8_gate_up_T, 2 * F,   H);
-            reg_pair(layers[l].fp8_down,    layers[l].fp8_down_T,    H,       F);
+            reg_blk(layers[l].fp8_qkv,     qkv_dim, H);
+            reg_blk(layers[l].fp8_o,       H,       q_dim);
+            reg_blk(layers[l].fp8_gate_up, 2 * F,   H);
+            reg_blk(layers[l].fp8_down,    H,       F);
         }
-        fp8_w_alloc.allocate(true);
-        for (int l = 0; l < L; l++) {
-            if (need_backward_T) {
-                layers[l].fp8_qkv_T.scale     = layers[l].fp8_qkv.scale;
-                layers[l].fp8_o_T.scale       = layers[l].fp8_o.scale;
-                layers[l].fp8_gate_up_T.scale = layers[l].fp8_gate_up.scale;
-                layers[l].fp8_down_T.scale    = layers[l].fp8_down.scale;
+        if (fp8_w_alloc.count > 0) {
+            fp8_w_alloc.allocate(true);
+            for (int l = 0; l < L; l++) {
+                if (layers[l].fp8_qkv.data)     LLMFP8Context::quantize_weight_blk128(layers[l].fp8_qkv,     layers[l].w_qkv,     qkv_dim, H,     0);
+                if (layers[l].fp8_o.data)       LLMFP8Context::quantize_weight_blk128(layers[l].fp8_o,       layers[l].w_o,       H,       q_dim, 0);
+                if (layers[l].fp8_gate_up.data) LLMFP8Context::quantize_weight_blk128(layers[l].fp8_gate_up, layers[l].w_gate_up, 2 * F,   H,     0);
+                if (layers[l].fp8_down.data)    LLMFP8Context::quantize_weight_blk128(layers[l].fp8_down,    layers[l].w_down,    H,       F,     0);
             }
-            LLMFP8Context::quantize_weight_pair(layers[l].fp8_qkv, need_backward_T ? &layers[l].fp8_qkv_T : nullptr,
-                layers[l].w_qkv, qkv_dim, H, 0);
-            LLMFP8Context::quantize_weight_pair(layers[l].fp8_o, need_backward_T ? &layers[l].fp8_o_T : nullptr,
-                layers[l].w_o, H, q_dim, 0);
-            LLMFP8Context::quantize_weight_pair(layers[l].fp8_gate_up, need_backward_T ? &layers[l].fp8_gate_up_T : nullptr,
-                layers[l].w_gate_up, 2 * F, H, 0);
-            LLMFP8Context::quantize_weight_pair(layers[l].fp8_down, need_backward_T ? &layers[l].fp8_down_T : nullptr,
-                layers[l].w_down, H, F, 0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
         }
-        LLM_CUDA_CHECK(cudaDeviceSynchronize());
-        use_fp8 = true;
         is_fp8_lora = true;
     }
 
@@ -477,17 +457,19 @@ struct LLMModel {
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
         size_t N = (size_t)B * T;
         if (enable_fp8 && !is_qlora) {
-            size_t N_pad = ((N + 15) / 16) * 16;
-            size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
-            size_t max_act = (N_pad > 4096 ? N_pad : (size_t)4096) * max_dim;
-            size_t max_w = (size_t)qkv_dim * H;
-            if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
-            if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
-            if ((size_t)H * F > max_w) max_w = (size_t)H * F;
-            fp8_ctx.init(be, max_act, max_w);
-            use_fp8 = true;
             if (lora_cfg.enabled()) {
-                init_fp8_weights(true, max_act);
+                // Block-128 W8A16 FP8 for decode/rollouts (M<=64) + exact BF16 for training (M>64)!
+                init_fp8_weights(false);
+            } else {
+                size_t N_pad = ((N + 15) / 16) * 16;
+                size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
+                size_t max_act = (N_pad > 4096 ? N_pad : (size_t)4096) * max_dim;
+                size_t max_w = (size_t)qkv_dim * H;
+                if ((size_t)2 * F * H > max_w) max_w = (size_t)2 * F * H;
+                if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
+                if ((size_t)H * F > max_w) max_w = (size_t)H * F;
+                fp8_ctx.init(be, max_act, max_w);
+                use_fp8 = true;
             }
         }
 

@@ -252,7 +252,7 @@ static void run_sft_worker(int rank, LLMDDPGroup* ddp, const SFTShard& shard, co
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
     if (rank == 0) {
         const char* mode_str = use_qlora ? "QLoRA-NF4" : (lc.enabled() ? "LoRA" : "Full");
-        const char* fp8_str = m.use_fp8 ? (m.fp8_ctx.hw_fp8 ? "fp8_hw" : "fp8_qdq") : "bf16";
+        const char* fp8_str = m.is_fp8_lora ? "fp8_w8a16" : (m.use_fp8 ? (m.fp8_ctx.hw_fp8 ? "fp8_hw" : "fp8_qdq") : "bf16");
         printf("[SFT] model=%s | L=%d H=%d nh=%d nkv=%d d=%d V=%d | mode=%s (r=%d) | prec=%s | gpus=%d | ckpt=%d (keep=%d/%d) | cg=%d | shuf=%d | seed=%d | opt=%s\n",
             model_path, cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads,
             cfg.head_dim, cfg.vocab_size, mode_str, lc.rank, fp8_str, world_size,
