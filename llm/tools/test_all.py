@@ -26,6 +26,8 @@ from transformers import (
     Gemma2Config, Gemma2ForCausalLM,
     LlamaConfig, LlamaForCausalLM,
     Qwen2Config, Qwen2ForCausalLM,
+    Qwen3_5TextConfig, Qwen3_5ForCausalLM,
+    Qwen3_5Config, Qwen3_5VisionConfig, Qwen3_5ForConditionalGeneration,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1172,6 +1174,390 @@ def test_multiturn_grpo_and_dungeon():
             print("  [PASS Multi-Turn Dungeon GRPO + Resume + eval_dungeon] step 2/2 exact match, skipped=0!\n")
 
 
+def test_qwen35_hybrid_parity():
+    print("=== [Test 15] Qwen3.5 Hybrid Gated DeltaNet + Gated Partial-RoPE Attn (D=256) Parity ===")
+    PAR_F32 = os.environ.get("TEST_PAR_F32", "./build/test_llm_parity_fp32")
+    PAR_BF16 = os.environ.get("TEST_PAR_BF16", "./build/test_llm_parity_bf16")
+
+    def make_q35_cfg(H=128, F_dim=256, L=4, nh=2, nkv=1, d=256, nk=2, nv=4, dk=64, dv=64, V=256, tie=True):
+        return Qwen3_5TextConfig(
+            vocab_size=V, hidden_size=H, intermediate_size=F_dim,
+            num_hidden_layers=L, num_attention_heads=nh, num_key_value_heads=nkv,
+            head_dim=d, max_position_embeddings=256, rms_norm_eps=1e-6,
+            tie_word_embeddings=tie, full_attention_interval=4,
+            linear_num_key_heads=nk, linear_num_value_heads=nv,
+            linear_key_head_dim=dk, linear_value_head_dim=dv, linear_conv_kernel_dim=4,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
+        )
+
+    # 15a. Exact Full-Weight HF Forward + Backward Gradient Parity (FP32 & BF16, ckpt=0 & ckpt=1, T=75 > chunk=64!)
+    torch.manual_seed(1501)
+    c = make_q35_cfg()
+    model_f32 = Qwen3_5ForCausalLM(c).to(torch.float32).eval()
+    # Give norm weights small non-zero perturbations and moderate A_log so every head has strong cross-chunk gradients!
+    with torch.no_grad():
+        for name, p in model_f32.named_parameters():
+            if "A_log" in name:
+                p.uniform_(-1.5, -0.3)
+            elif "norm" in name or "dt_bias" in name:
+                p.add_(torch.randn_like(p) * 0.1)
+
+    B, T, V = 2, 75, c.vocab_size  # T=75 crosses C=64 chunk boundary AND exercises t>=T zero-padding!
+    rng = np.random.default_rng(1501)
+    toks = rng.integers(0, V, size=(B, T), dtype=np.int32)
+    tgts = np.full((B, T), -100, dtype=np.int32); tgts[:, :-1] = toks[:, 1:]
+    msks = np.ones((B, T), dtype=np.float32); msks[:, -1] = 0.0; msks[:, :5] = 0.0
+
+    with tempfile.TemporaryDirectory() as td:
+        for label, bin_p, dtype_s, be, ckpt, atol, rtol, mcos in [
+            ("FP32/q35_base_ckpt0",    PAR_F32,  "fp32", "base",   0, 2e-4, 3e-4, 0.99999),
+            ("FP32/q35_base_ckpt1",    PAR_F32,  "fp32", "base",   1, 2e-4, 3e-4, 0.99999),
+            ("BF16/q35_ampere_ckpt0",  PAR_BF16, "bf16", "ampere", 0, 4e-2, 5e-2, 0.998),
+            ("BF16/q35_ampere_ckpt1",  PAR_BF16, "bf16", "ampere", 1, 4e-2, 5e-2, 0.998),
+        ]:
+            ref_m = Qwen3_5ForCausalLM(c).to(torch.float32 if dtype_s == "fp32" else torch.bfloat16)
+            ref_m.load_state_dict({k: v.to(ref_m.dtype) for k, v in model_f32.state_dict().items()})
+            ref_m.eval()
+            mp = os.path.join(td, f"{label.replace('/', '_')}.pufllm")
+            bp = os.path.join(td, "bat.bin")
+            op = os.path.join(td, "out.bin")
+            export_model_obj(ref_m, mp, dtype=dtype_s)
+            with open(bp, "wb") as f:
+                f.write(struct.pack("<4i", B, T, 32, 1))  # dump_full_grads=1
+                f.write(toks.tobytes()); f.write(tgts.tobytes()); f.write(msks.tobytes())
+            subprocess.run([bin_p, mp, bp, op, be, str(ckpt)], check=True)
+
+            # HF reference in FP32 (for BF16, run HF on BF16-rounded weights in FP32 for exact reference!)
+            ref_f32 = Qwen3_5ForCausalLM(c).to(torch.float32)
+            ref_f32.load_state_dict({k: v.float() for k, v in ref_m.state_dict().items()})
+            ref_f32.zero_grad()
+            h_capture = {}
+            def _cap_hook(_mod, _inp, out):
+                h_capture["h"] = out.detach().float().cpu().numpy()
+            hk = ref_f32.model.norm.register_forward_hook(_cap_hook)
+            out = ref_f32(input_ids=torch.tensor(toks, dtype=torch.long), use_cache=False)
+            hk.remove()
+            ce = F.cross_entropy(out.logits.view(-1, V), torch.tensor(tgts, dtype=torch.long).view(-1), ignore_index=-100, reduction="none").view(B, T)
+            loss_ref = (ce * torch.tensor(msks)).sum() / torch.tensor(msks).sum()
+            loss_ref.backward()
+
+            H, F_dim, d = c.hidden_size, c.intermediate_size, c.head_dim
+            q_dim, q_proj_dim, kv_dim = c.num_attention_heads * d, 2 * c.num_attention_heads * d, c.num_key_value_heads * d
+            qkv_dim = q_proj_dim + 2 * kv_dim
+            nk, nv, dk, dv = c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
+            conv_dim, val_dim = 2 * nk * dk + nv * dv, nv * dv
+
+            errs = {}
+            with open(op, "rb") as f:
+                got_loss = struct.unpack("<f", f.read(4))[0]
+                lrows = struct.unpack("<i", f.read(4))[0]
+                got_logits = np.frombuffer(f.read(lrows * V * 4), dtype=np.float32).reshape(lrows, V)
+                got_h = np.frombuffer(f.read(B * T * H * 4), dtype=np.float32).reshape(B, T, H)
+                ref_logits = out.logits.detach().float().cpu().numpy().reshape(-1, V)[:lrows]
+                assert abs(got_loss - float(loss_ref.item())) < (1e-4 if dtype_s == "fp32" else 2e-2), (
+                    f"[{label}] loss mismatch: {got_loss} vs {float(loss_ref.item())}")
+                test_llm_parity.check_tensor(f"{label}.logits", got_logits, ref_logits, atol, rtol, errs, mcos)
+                test_llm_parity.check_tensor(f"{label}.h_final", got_h, h_capture["h"], atol, rtol, errs, mcos)
+
+                def r_arr(shape):
+                    n = 1
+                    for s in shape: n *= s
+                    return np.frombuffer(f.read(n * 4), dtype=np.float32).reshape(shape)
+
+                test_llm_parity.check_tensor(f"{label}.d_embed", r_arr((V, H)), ref_f32.model.embed_tokens.weight.grad.numpy(), atol, rtol, errs, mcos)
+                for l in range(c.num_hidden_layers):
+                    blk = ref_f32.model.layers[l]
+                    test_llm_parity.check_tensor(f"{label}.L{l}.d_norm1", r_arr((H,)), blk.input_layernorm.weight.grad.numpy(), atol, rtol, errs, mcos)
+                    if (l + 1) % 4 != 0:
+                        la = blk.linear_attn
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_in_qkv", r_arr((conv_dim, H)), la.in_proj_qkv.weight.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_in_z", r_arr((val_dim, H)), la.in_proj_z.weight.grad.numpy(), atol, rtol, errs, mcos)
+                        g_ba_ref = torch.cat([la.in_proj_b.weight.grad, la.in_proj_a.weight.grad], dim=0).numpy()
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_in_ba", r_arr((2 * nv, H)), g_ba_ref, atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_conv1d", r_arr((conv_dim, 4)), la.conv1d.weight.grad.squeeze(1).numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_A_log", r_arr((nv,)), la.A_log.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_dt_bias", r_arr((nv,)), la.dt_bias.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_gdn_norm", r_arr((dv,)), la.norm.weight.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_out_proj", r_arr((H, val_dim)), la.out_proj.weight.grad.numpy(), atol, rtol, errs, mcos)
+                    else:
+                        sa = blk.self_attn
+                        g_qkv_ref = torch.cat([sa.q_proj.weight.grad, sa.k_proj.weight.grad, sa.v_proj.weight.grad], dim=0).numpy()
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_qkv", r_arr((qkv_dim, H)), g_qkv_ref, atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_q_norm", r_arr((d,)), sa.q_norm.weight.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_k_norm", r_arr((d,)), sa.k_norm.weight.grad.numpy(), atol, rtol, errs, mcos)
+                        test_llm_parity.check_tensor(f"{label}.L{l}.d_o", r_arr((H, q_dim)), sa.o_proj.weight.grad.numpy(), atol, rtol, errs, mcos)
+                    test_llm_parity.check_tensor(f"{label}.L{l}.d_norm2", r_arr((H,)), blk.post_attention_layernorm.weight.grad.numpy(), atol, rtol, errs, mcos)
+                    g_gu_ref = torch.cat([blk.mlp.gate_proj.weight.grad, blk.mlp.up_proj.weight.grad], dim=0).numpy()
+                    test_llm_parity.check_tensor(f"{label}.L{l}.d_gate_up", r_arr((2 * F_dim, H)), g_gu_ref, atol, rtol, errs, mcos)
+                    test_llm_parity.check_tensor(f"{label}.L{l}.d_down", r_arr((H, F_dim)), blk.mlp.down_proj.weight.grad.numpy(), atol, rtol, errs, mcos)
+                test_llm_parity.check_tensor(f"{label}.d_final_norm", r_arr((H,)), ref_f32.model.norm.weight.grad.numpy(), atol, rtol, errs, mcos)
+            worst_rel = max(v[1] for v in errs.values())
+            worst_cos = min(v[2] for v in errs.values())
+            print(f"  [PASS {label}] T={T} (cross-chunk) | loss={got_loss:.5f} | worst_rel={worst_rel:.2e} min_cos={worst_cos:.6f}")
+
+        # 15b. Packed doc_id Parity (3 variable-length docs + trailing -1 pad crossing chunk=64!)
+        T_pk = 100
+        d_lens = [35, 42, 15]  # doc 0: [0..34], doc 1: [35..76] (crosses 64!), doc 2: [77..91], pad: [92..99]
+        p_toks = np.zeros((1, T_pk), dtype=np.int32)
+        p_tgts = np.full((1, T_pk), -100, dtype=np.int32)
+        p_msks = np.zeros((1, T_pk), dtype=np.float32)
+        p_docs = np.full((1, T_pk), -1, dtype=np.int32)
+        p_poss = np.zeros((1, T_pk), dtype=np.int32)
+        off = 0
+        doc_slices = []
+        for di, dl in enumerate(d_lens):
+            seq = rng.integers(1, V, size=dl, dtype=np.int32)
+            p_toks[0, off:off + dl] = seq
+            p_tgts[0, off:off + dl - 1] = seq[1:]
+            p_msks[0, off:off + dl - 1] = 1.0
+            p_docs[0, off:off + dl] = di
+            p_poss[0, off:off + dl] = np.arange(dl, dtype=np.int32)
+            doc_slices.append((off, dl, seq))
+            off += dl
+
+        mp_pk = os.path.join(td, "q35_pk.pufllm")
+        bp_pk = os.path.join(td, "q35_pk.bin")
+        op_pk = os.path.join(td, "q35_pk_out.bin")
+        export_model_obj(model_f32, mp_pk, dtype="fp32")
+        with open(bp_pk, "wb") as f:
+            f.write(struct.pack("<4i", 1, T_pk, 32, 3))  # dump_full_grads=1 | has_doc_pos=2
+            f.write(p_toks.tobytes()); f.write(p_tgts.tobytes()); f.write(p_msks.tobytes())
+            f.write(p_docs.tobytes()); f.write(p_poss.tobytes())
+        subprocess.run([PAR_F32, mp_pk, bp_pk, op_pk, "base", "0"], check=True)
+
+        # Reference: 3 completely independent HF passes accumulated with identical 1/total_valid scale!
+        model_f32.zero_grad()
+        tot_valid = float(p_msks.sum())
+        ref_loss_pk = 0.0
+        for _, dl, seq in doc_slices:
+            out_d = model_f32(input_ids=torch.tensor([seq], dtype=torch.long), use_cache=False)
+            ce_d = F.cross_entropy(out_d.logits[0, :-1], torch.tensor(seq[1:], dtype=torch.long), reduction="sum") / tot_valid
+            ce_d.backward()
+            ref_loss_pk += float(ce_d.item())
+
+        with open(op_pk, "rb") as f:
+            got_loss_pk = struct.unpack("<f", f.read(4))[0]
+            lrows = struct.unpack("<i", f.read(4))[0]
+            _ = f.read(lrows * V * 4)
+            _ = f.read(T_pk * c.hidden_size * 4)
+            got_demb = np.frombuffer(f.read(V * c.hidden_size * 4), dtype=np.float32).reshape(V, c.hidden_size)
+        errs_pk = {}
+        assert abs(got_loss_pk - ref_loss_pk) < 1e-4, f"Packed Q3.5 loss mismatch: {got_loss_pk} vs {ref_loss_pk}"
+        test_llm_parity.check_tensor("Q3.5_packed.d_embed", got_demb, model_f32.model.embed_tokens.weight.grad.numpy(), 2e-4, 3e-4, errs_pk, 0.99999)
+        print(f"  [PASS Qwen3.5 Packed doc_id] 3 docs + pad (T=100, cross-chunk) | loss={got_loss_pk:.5f} | d_embed rel={errs_pk['Q3.5_packed.d_embed'][1]:.2e}!")
+
+        # 15c. Hybrid LoRA Gradient Parity (FP32 & BF16) + SFT CLI (LoRA FP8, QLoRA NF4, keep-layers) + VL/CausalLM --to-hf Round-Trip!
+        class LoRALinear(nn.Module):
+            def __init__(self, base, sc, A0, B0):
+                super().__init__()
+                self.base = base
+                self.A = nn.Parameter(A0.clone())
+                self.B = nn.Parameter(B0.clone())
+                self.sc = sc
+            def forward(self, x):
+                return self.base(x) + self.sc * F.linear(F.linear(x, self.A), self.B)
+
+        rank, alpha = 8, 16.0
+        scale_l = alpha / rank
+        lora_m = Qwen3_5ForCausalLM(c).to(torch.float32).eval()
+        lora_m.load_state_dict(model_f32.state_dict())
+        for p in lora_m.parameters(): p.requires_grad_(False)
+        H, F_dim, d = c.hidden_size, c.intermediate_size, c.head_dim
+        q_dim, q_proj_dim, kv_dim = c.num_attention_heads * d, 2 * c.num_attention_heads * d, c.num_key_value_heads * d
+        nk, nv, dk, dv = c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
+        conv_dim, val_dim = 2 * nk * dk + nv * dv, nv * dv
+
+        lora_params, init_blobs = [], []
+        for l in range(c.num_hidden_layers):
+            blk = lora_m.model.layers[l]
+            if (l + 1) % 4 != 0:
+                specs = [("in_proj_qkv", blk.linear_attn, conv_dim, H),
+                         ("in_proj_z",   blk.linear_attn, val_dim,  H),
+                         ("out_proj",    blk.linear_attn, H,        val_dim)]
+            else:
+                specs = [("q_proj", blk.self_attn, q_proj_dim, H),
+                         ("k_proj", blk.self_attn, kv_dim,     H),
+                         ("v_proj", blk.self_attn, kv_dim,     H),
+                         ("o_proj", blk.self_attn, H,          q_dim)]
+            specs += [("gate_proj", blk.mlp, F_dim, H), ("up_proj", blk.mlp, F_dim, H), ("down_proj", blk.mlp, H, F_dim)]
+            for attr, parent, out_d, in_d in specs:
+                A0 = torch.randn(rank, in_d, dtype=torch.float32) * (1.0 / math.sqrt(in_d))
+                B0 = torch.randn(out_d, rank, dtype=torch.float32) * 0.05
+                init_blobs.append(A0.numpy().tobytes()); init_blobs.append(B0.numpy().tobytes())
+                w_mod = LoRALinear(getattr(parent, attr), scale_l, A0, B0)
+                setattr(parent, attr, w_mod)
+                lora_params.append((f"L{l}.{attr}.A", w_mod.A)); lora_params.append((f"L{l}.{attr}.B", w_mod.B))
+
+        out_l = lora_m(input_ids=torch.tensor(toks, dtype=torch.long), use_cache=False)
+        ce_l = F.cross_entropy(out_l.logits.view(-1, V), torch.tensor(tgts, dtype=torch.long).view(-1), ignore_index=-100, reduction="none").view(B, T)
+        loss_l_ref = (ce_l * torch.tensor(msks)).sum() / torch.tensor(msks).sum()
+        loss_l_ref.backward()
+
+        lp_bin = os.path.join(td, "q35_lora_init.bin")
+        lb_bin = os.path.join(td, "q35_lora_bat.bin")
+        open(lp_bin, "wb").write(b"".join(init_blobs))
+        with open(lb_bin, "wb") as f:
+            f.write(struct.pack("<3i", B, T, 32))
+            f.write(toks.tobytes()); f.write(tgts.tobytes()); f.write(msks.tobytes())
+
+        for tag, exe, dt, be, ckpt, atol, rtol, mcos in [
+            ("FP32/q35_lora_ckpt0", COMP_F32,  "fp32", "base",   0, 2e-4, 3e-4, 0.99999),
+            ("BF16/q35_lora_ckpt1", COMP_BF16, "bf16", "ampere", 1, 3e-2, 4e-2, 0.998),
+        ]:
+            mp_l = os.path.join(td, f"{tag.replace('/', '_')}.pufllm")
+            op_l = os.path.join(td, f"{tag.replace('/', '_')}.out")
+            export_model_obj(model_f32.to(torch.float32 if dt == "fp32" else torch.bfloat16), mp_l, dtype=dt)
+            subprocess.run([exe, "lora_parity", mp_l, lb_bin, lp_bin, op_l, be, str(ckpt), str(rank), str(alpha)], check=True)
+            errs_l = {}
+            with open(op_l, "rb") as f:
+                gl = struct.unpack("<f", f.read(4))[0]
+                assert abs(gl - float(loss_l_ref.item())) < (1e-4 if dt == "fp32" else 2e-2), f"[{tag}] loss {gl} vs {float(loss_l_ref.item())}"
+                for pname, p in lora_params:
+                    got = np.frombuffer(f.read(p.numel() * 4), dtype=np.float32).reshape(p.shape)
+                    test_llm_parity.check_tensor(f"{tag}.{pname}", got, p.grad.numpy(), atol, rtol, errs_l, mcos)
+            print(f"  [PASS {tag}] all {len(lora_params)} hybrid LoRA A/B grads | min_cos={min(v[2] for v in errs_l.values()):.6f}!")
+        model_f32.to(torch.float32)
+
+        # End-to-end SFT CLI (LoRA FP8, QLoRA NF4, Full, keep-layers=2) + CausalLM & VL --to-hf Round-Trip!
+        bf16_p = os.path.join(td, "q35_bf16.pufllm")
+        nf4_p = os.path.join(td, "q35_nf4.pufllm")
+        sft_d = os.path.join(td, "q35_sft.pufdata")
+        export_model_obj(model_f32.to(torch.bfloat16), bf16_p, dtype="bf16")
+        export_model_obj(model_f32.to(torch.bfloat16), nf4_p, dtype="nf4")
+        model_f32.to(torch.float32)
+        nseq, T_s = 8, 72
+        st = rng.integers(1, V, size=(nseq, T_s), dtype=np.int32)
+        sy = np.full((nseq, T_s), -100, dtype=np.int32); sy[:, :-1] = st[:, 1:]
+        sm = np.ones((nseq, T_s), dtype=np.float32); sm[:, -1] = 0.0
+        sd_ids = np.zeros((nseq, T_s), dtype=np.int32)
+        sp_ids = np.tile(np.arange(T_s, dtype=np.int32), (nseq, 1))
+        with open(sft_d, "wb") as f:
+            f.write(struct.pack("<4I", 0x54444650, 2, nseq, T_s))
+            f.write(st.tobytes()); f.write(sy.tobytes()); f.write(sm.tobytes())
+            f.write(sd_ids.tobytes()); f.write(sp_ids.tobytes())
+
+        merged_puf = os.path.join(td, "q35_merged.pufllm")
+        for sft_tag, mp_in, extra in [
+            ("LoRA+FP8", bf16_p, ["--lora-rank=8", "--lora-alpha=16", "--fp8=1", "--keep-layers=2", f"--out={merged_puf}"]),
+            ("QLoRA-NF4", nf4_p, ["--lora-rank=8", "--lora-alpha=16", "--keep-layers=2"]),
+            ("Full-BF16", bf16_p, ["--lora-rank=0", "--keep-layers=2"]),
+        ]:
+            rs = subprocess.run([
+                PUFFER_LLM, "sft", f"--model={mp_in}", f"--data={sft_d}",
+                "--batch=2", f"--seq={T_s}", "--accum=2", "--steps=5", "--warmup=1",
+                "--lr=2e-3", "--cudagraphs=1", "--seed=15", "--log-interval=1",
+            ] + extra, check=True, capture_output=True, text=True)
+            assert "skipped=0" in rs.stdout, rs.stdout
+            slines = [ln for ln in rs.stdout.splitlines() if "step=" in ln]
+            l0 = float(slines[0].split("loss=")[1].split()[0])
+            l_end = float(slines[-1].split("loss=")[1].split()[0])
+            assert l_end < l0, f"[Q3.5 {sft_tag}] loss did not drop: {l0} -> {l_end}"
+            print(f"  [PASS Qwen3.5 SFT {sft_tag}] loss {l0:.4f} -> {l_end:.4f} (skipped=0, keep=2/4)!")
+
+        # Verify --to-hf round-trip for BOTH Qwen3_5ForCausalLM and Qwen3_5ForConditionalGeneration (preserving vision tower!)
+        base_clm_dir = os.path.join(td, "hf_clm_base")
+        out_clm_dir = os.path.join(td, "hf_clm_merged")
+        model_f32.to(torch.bfloat16).save_pretrained(base_clm_dir)
+        import_pufllm_to_hf(merged_puf, base_clm_dir, out_clm_dir)
+        reloaded_clm = Qwen3_5ForCausalLM.from_pretrained(out_clm_dir, dtype="auto").eval()
+        # Re-export reloaded HF and verify exact byte-for-byte weight match with merged_puf!
+        reexp_puf = os.path.join(td, "reexp.pufllm")
+        export_model_obj(reloaded_clm, reexp_puf, dtype="bf16")
+        w_off = 80 + 36 + (64 // 2) * 4  # skip inv_freq (from_pretrained restores FP32 inv_freq vs .to(bf16))
+        mb, rb = open(merged_puf, "rb").read(), open(reexp_puf, "rb").read()
+        assert mb[:116] == rb[:116] and mb[w_off:] == rb[w_off:], "Qwen3.5 CausalLM --to-hf round-trip mismatch!"
+
+        # Now test Qwen3_5ForConditionalGeneration (multimodal wrapper, like Qwen/Qwen3.5-4B!)
+        vcfg = Qwen3_5VisionConfig(depth=1, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=H)
+        vl_cfg = Qwen3_5Config(text_config=c.to_dict(), vision_config=vcfg.to_dict(), tie_word_embeddings=True)
+        vl_m = Qwen3_5ForConditionalGeneration(vl_cfg).to(torch.bfloat16).eval()
+        vis_before = vl_m.model.visual.patch_embed.proj.weight.detach().clone()
+        vl_base_dir = os.path.join(td, "hf_vl_base")
+        vl_out_dir = os.path.join(td, "hf_vl_merged")
+        vl_m.save_pretrained(vl_base_dir)
+        import_pufllm_to_hf(merged_puf, vl_base_dir, vl_out_dir)
+        vl_reloaded = Qwen3_5ForConditionalGeneration.from_pretrained(vl_out_dir, dtype="auto").eval()
+        assert torch.equal(vl_reloaded.model.visual.patch_embed.proj.weight, vis_before), "VL vision tower was modified!"
+        vl_reexp_puf = os.path.join(td, "vl_reexp.pufllm")
+        export_model_obj(vl_reloaded, vl_reexp_puf, dtype="bf16")
+        vb = open(vl_reexp_puf, "rb").read()
+        assert mb[:116] == vb[:116] and mb[w_off:] == vb[w_off:], "Qwen3.5 VL --to-hf round-trip mismatch!"
+        print("  [PASS Qwen3.5 --to-hf Round-Trip] CausalLM & ConditionalGeneration (vision tower preserved, 100% byte-identical)!")
+        model_f32.to(torch.float32)
+
+        # 15d. Multi-Turn Hybrid Cache (Shared Prefix >=32 + Chunked Prefill + CUDA-Graphed Decode) + Left-Padded Generate Parity!
+        B_mt, n_turns, gen_per = 3, 3, 6
+        shared_sys = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+                      11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111, 121, 131, 141, 151, 161, 171, 181]
+        turn_user = [
+            [shared_sys + [5, 6, 7], shared_sys + [8, 9, 10, 11, 12], shared_sys + [13]],
+            [[201, 202, 203, 204, 205], [210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227], [230, 231]],
+            [[55, 56, 57], [65, 66, 67, 68, 69, 70], [75, 76, 77, 78]],
+        ]
+        hf_mt_ref = [[None] * B_mt for _ in range(n_turns)]
+        for b in range(B_mt):
+            ctx = []
+            for ti in range(n_turns):
+                ctx.extend(turn_user[ti][b])
+                gb = []
+                for _ in range(gen_per):
+                    with torch.no_grad():
+                        nxt = int(model_f32(torch.tensor([ctx], dtype=torch.long)).logits[0, -1].argmax().item())
+                    gb.append(nxt); ctx.append(nxt)
+                hf_mt_ref[ti][b] = gb
+
+        mt_in = os.path.join(td, "q35_mt_in.bin")
+        with open(mt_in, "wb") as f:
+            f.write(struct.pack("<3i", B_mt, n_turns, gen_per))
+            for ti in range(n_turns):
+                for b in range(B_mt):
+                    arr = turn_user[ti][b]
+                    f.write(struct.pack("<i", len(arr)))
+                    f.write(struct.pack(f"<{len(arr)}i", *arr))
+
+        for dt_tag, dt_s, exe in [("FP32", "fp32", COMP_F32), ("BF16", "bf16", COMP_BF16)]:
+            mp_g = os.path.join(td, f"q35_mt_{dt_tag}.pufllm")
+            out_g = os.path.join(td, f"q35_mt_{dt_tag}.out")
+            export_model_obj(model_f32.to(torch.float32 if dt_s == "fp32" else torch.bfloat16), mp_g, dtype=dt_s)
+            subprocess.run([exe, "mt_gen_parity", mp_g, mt_in, out_g, "128", "16", "-1"], check=True)
+            with open(out_g, "rb") as f:
+                for ti in range(n_turns):
+                    for b in range(B_mt):
+                        n = struct.unpack("<i", f.read(4))[0]
+                        got = list(struct.unpack(f"<{n}i", f.read(4 * n)))
+                        assert got == hf_mt_ref[ti][b], f"[Q3.5 {dt_tag}] MT hybrid cache mismatch turn {ti} seq {b}: {got} vs {hf_mt_ref[ti][b]}"
+        model_f32.to(torch.float32)
+        print(f"  [PASS Qwen3.5 Multi-Turn Hybrid Cache] {B_mt * n_turns * gen_per}/{B_mt * n_turns * gen_per} exact greedy tokens vs HF (shared prefix LCP + chunked prefill + CUDA-graphed decode, FP32 & BF16)!")
+
+        # Also test left-padded generate_batch (Split-K FlashDecoding D=256 + DeltaNet left-pad masking!)
+        P_len, max_new = 40, 12
+        p_starts = np.array([0, 11, 23], dtype=np.int32)
+        prompts = np.full((3, P_len), 1, dtype=np.int32)
+        hf_lp_ref = []
+        for b in range(3):
+            real_p = rng.integers(2, V, size=P_len - p_starts[b], dtype=np.int32)
+            prompts[b, p_starts[b]:] = real_p
+            ctx = list(real_p)
+            gb = []
+            for _ in range(max_new):
+                with torch.no_grad():
+                    nxt = int(model_f32(torch.tensor([ctx], dtype=torch.long)).logits[0, -1].argmax().item())
+                gb.append(nxt); ctx.append(nxt)
+            hf_lp_ref.append(gb)
+        lp_in = os.path.join(td, "q35_lp_in.bin")
+        lp_out = os.path.join(td, "q35_lp_out.bin")
+        mp_lp = os.path.join(td, "q35_lp.pufllm")
+        export_model_obj(model_f32, mp_lp, dtype="fp32")
+        with open(lp_in, "wb") as f:
+            f.write(struct.pack("<2i", 3, P_len))
+            f.write(prompts.tobytes()); f.write(p_starts.tobytes())
+        subprocess.run([COMP_F32, "gen_leftpad", mp_lp, lp_in, lp_out, str(max_new), "0.0", "42", "-1", "base"], check=True)
+        got_lp = np.frombuffer(open(lp_out, "rb").read(), dtype=np.int32).reshape(3, max_new)
+        for b in range(3):
+            assert list(got_lp[b]) == hf_lp_ref[b], f"[Q3.5 Left-Pad] seq {b}: {list(got_lp[b])} vs {hf_lp_ref[b]}"
+        print("  [PASS Qwen3.5 Left-Padded generate_batch] 36/36 exact greedy tokens vs HF (Split-K D=256 + DeltaNet left-pad)!\n")
+
+
 def main():
     print("================ PUFFERLIB-LLM FULL AUTOMATED TEST SUITE ================\n")
     test_llm_parity.main()
@@ -1187,7 +1573,8 @@ def main():
     test_fp8_and_multigpu_ddp()
     test_lossless_speedups_parity()
     test_multiturn_grpo_and_dungeon()
-    print("================ ALL 14 AUTOMATED TEST GROUPS PASSED! ================")
+    test_qwen35_hybrid_parity()
+    print("================ ALL 15 AUTOMATED TEST GROUPS PASSED! ================")
 
 
 if __name__ == "__main__":

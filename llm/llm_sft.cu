@@ -63,8 +63,10 @@ static double llm_wall_time() {
 static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool use_muon) {
     size_t trainable = 0;
     int L = m.cfg.num_layers, H = m.cfg.hidden_size, V = m.cfg.vocab_size;
-    int q_dim = m.cfg.q_dim(), kv_dim = m.cfg.kv_dim(), qkv_dim = m.cfg.qkv_dim();
+    int q_dim = m.cfg.q_dim(), q_proj_dim = m.cfg.q_proj_dim(), kv_dim = m.cfg.kv_dim(), qkv_dim = m.cfg.qkv_dim();
     int F = m.cfg.intermediate_size, d = m.cfg.head_dim;
+    int conv_dim = m.cfg.lin_conv_dim(), val_dim = m.cfg.lin_val_dim();
+    int nv = m.cfg.lin_num_v_heads, dv = m.cfg.lin_head_v_dim;
 
     if (m.lora_cfg.enabled()) {
         int r = m.lora_cfg.rank;
@@ -75,18 +77,24 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
                 opt.add_param(B, dB, (size_t)Out * r, Out, r, true, false);
                 trainable += (size_t)r * In + (size_t)Out * r;
             };
-            if (m.lora[l].Aqkv) {
-                opt.add_param(m.lora[l].Aqkv, m.lora_grads[l].Aqkv, (size_t)3 * r * H, 3 * r, H, true, false);
-                opt.add_param(m.lora[l].Bq, m.lora_grads[l].Bq, (size_t)q_dim * r, q_dim, r, true, false);
-                opt.add_param(m.lora[l].Bk, m.lora_grads[l].Bk, (size_t)kv_dim * r, kv_dim, r, true, false);
-                opt.add_param(m.lora[l].Bv, m.lora_grads[l].Bv, (size_t)kv_dim * r, kv_dim, r, true, false);
-                trainable += (size_t)3 * r * H + (size_t)(q_dim + 2 * kv_dim) * r;
+            if (m.cfg.is_linear_layer(l)) {
+                add_ab(m.lora[l].A_in_qkv, m.lora[l].B_in_qkv, m.lora_grads[l].A_in_qkv, m.lora_grads[l].B_in_qkv, conv_dim, H);
+                add_ab(m.lora[l].A_in_z,   m.lora[l].B_in_z,   m.lora_grads[l].A_in_z,   m.lora_grads[l].B_in_z,   val_dim,  H);
+                add_ab(m.lora[l].A_out,    m.lora[l].B_out,    m.lora_grads[l].A_out,    m.lora_grads[l].B_out,    H,        val_dim);
             } else {
-                add_ab(m.lora[l].Aq, m.lora[l].Bq, m.lora_grads[l].Aq, m.lora_grads[l].Bq, q_dim, H);
-                add_ab(m.lora[l].Ak, m.lora[l].Bk, m.lora_grads[l].Ak, m.lora_grads[l].Bk, kv_dim, H);
-                add_ab(m.lora[l].Av, m.lora[l].Bv, m.lora_grads[l].Av, m.lora_grads[l].Bv, kv_dim, H);
+                if (m.lora[l].Aqkv) {
+                    opt.add_param(m.lora[l].Aqkv, m.lora_grads[l].Aqkv, (size_t)3 * r * H, 3 * r, H, true, false);
+                    opt.add_param(m.lora[l].Bq, m.lora_grads[l].Bq, (size_t)q_proj_dim * r, q_proj_dim, r, true, false);
+                    opt.add_param(m.lora[l].Bk, m.lora_grads[l].Bk, (size_t)kv_dim * r, kv_dim, r, true, false);
+                    opt.add_param(m.lora[l].Bv, m.lora_grads[l].Bv, (size_t)kv_dim * r, kv_dim, r, true, false);
+                    trainable += (size_t)3 * r * H + (size_t)(q_proj_dim + 2 * kv_dim) * r;
+                } else {
+                    add_ab(m.lora[l].Aq, m.lora[l].Bq, m.lora_grads[l].Aq, m.lora_grads[l].Bq, q_proj_dim, H);
+                    add_ab(m.lora[l].Ak, m.lora[l].Bk, m.lora_grads[l].Ak, m.lora_grads[l].Bk, kv_dim, H);
+                    add_ab(m.lora[l].Av, m.lora[l].Bv, m.lora_grads[l].Av, m.lora_grads[l].Bv, kv_dim, H);
+                }
+                add_ab(m.lora[l].Ao, m.lora[l].Bo, m.lora_grads[l].Ao, m.lora_grads[l].Bo, H, q_dim);
             }
-            add_ab(m.lora[l].Ao, m.lora[l].Bo, m.lora_grads[l].Ao, m.lora_grads[l].Bo, H, q_dim);
             if (m.lora[l].Agu) {
                 opt.add_param(m.lora[l].Agu, m.lora_grads[l].Agu, (size_t)2 * r * H, 2 * r, H, true, false);
                 opt.add_param(m.lora[l].Bg, m.lora_grads[l].Bg, (size_t)F * r, F, r, true, false);
@@ -103,22 +111,37 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
         trainable += (size_t)V * H;
         for (int l = 0; l < L; l++) {
             opt.add_param(m.layers[l].norm1, m.grads[l].norm1_f32, H, 0, 0, false, false);
-            opt.add_param(m.layers[l].w_qkv, m.grads[l].w_qkv, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
-            trainable += H + (size_t)qkv_dim * H;
-            if (m.cfg.has_qkv_bias) {
-                opt.add_param(m.layers[l].b_qkv, m.grads[l].b_qkv_f32, qkv_dim, 0, 0, false, false);
-                trainable += qkv_dim;
+            trainable += H;
+            if (m.cfg.is_linear_layer(l)) {
+                opt.add_param(m.layers[l].w_in_qkv, m.grads[l].w_in_qkv, (size_t)conv_dim * H, conv_dim, H, true, use_muon);
+                opt.add_param(m.layers[l].w_in_z, m.grads[l].w_in_z, (size_t)val_dim * H, val_dim, H, true, use_muon);
+                opt.add_param(m.layers[l].w_in_ba, m.grads[l].w_in_ba, (size_t)(2 * nv) * H, 2 * nv, H, true, false);
+                opt.add_param(m.layers[l].w_conv1d, m.grads[l].w_conv1d_f32, (size_t)conv_dim * 4, 0, 0, false, false);
+                opt.add_param_f32(m.layers[l].gdn_A_log, m.grads[l].gdn_A_log_f32, (size_t)nv, false);
+                opt.add_param_f32(m.layers[l].gdn_dt_bias, m.grads[l].gdn_dt_bias_f32, (size_t)nv, false);
+                opt.add_param(m.layers[l].gdn_norm, m.grads[l].gdn_norm_f32, (size_t)dv, 0, 0, false, false);
+                opt.add_param(m.layers[l].w_out_proj, m.grads[l].w_out_proj, (size_t)H * val_dim, H, val_dim, true, use_muon);
+                trainable += (size_t)conv_dim * H + (size_t)val_dim * H + (size_t)(2 * nv) * H +
+                    (size_t)conv_dim * 4 + (size_t)(2 * nv) + (size_t)dv + (size_t)H * val_dim;
+            } else {
+                opt.add_param(m.layers[l].w_qkv, m.grads[l].w_qkv, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
+                trainable += (size_t)qkv_dim * H;
+                if (m.cfg.has_qkv_bias) {
+                    opt.add_param(m.layers[l].b_qkv, m.grads[l].b_qkv_f32, qkv_dim, 0, 0, false, false);
+                    trainable += qkv_dim;
+                }
+                if (m.cfg.has_qk_norm) {
+                    opt.add_param(m.layers[l].q_norm, m.grads[l].q_norm_f32, d, 0, 0, false, false);
+                    opt.add_param(m.layers[l].k_norm, m.grads[l].k_norm_f32, d, 0, 0, false, false);
+                    trainable += 2 * d;
+                }
+                opt.add_param(m.layers[l].w_o, m.grads[l].w_o, (size_t)H * q_dim, H, q_dim, true, use_muon);
+                trainable += (size_t)H * q_dim;
             }
-            if (m.cfg.has_qk_norm) {
-                opt.add_param(m.layers[l].q_norm, m.grads[l].q_norm_f32, d, 0, 0, false, false);
-                opt.add_param(m.layers[l].k_norm, m.grads[l].k_norm_f32, d, 0, 0, false, false);
-                trainable += 2 * d;
-            }
-            opt.add_param(m.layers[l].w_o, m.grads[l].w_o, (size_t)H * q_dim, H, q_dim, true, use_muon);
             opt.add_param(m.layers[l].norm2, m.grads[l].norm2_f32, H, 0, 0, false, false);
             opt.add_param(m.layers[l].w_gate_up, m.grads[l].w_gate_up, (size_t)2 * F * H, 2 * F, H, true, use_muon);
             opt.add_param(m.layers[l].w_down, m.grads[l].w_down, (size_t)H * F, H, F, true, use_muon);
-            trainable += (size_t)H * q_dim + H + (size_t)2 * F * H + (size_t)H * F;
+            trainable += H + (size_t)2 * F * H + (size_t)H * F;
         }
         opt.add_param(m.final_norm, m.d_final_norm_f32, H, 0, 0, false, false);
         trainable += H;

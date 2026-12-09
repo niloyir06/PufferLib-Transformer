@@ -42,6 +42,18 @@ __global__ void llm_build_leftpad_masks_kernel(int* __restrict__ doc_ids,
     }
 }
 
+__global__ void llm_build_prefill_gdn_spans_kernel(int* __restrict__ slot_off,
+        int* __restrict__ slot_len, const int* __restrict__ prompt_starts,
+        int B, int P_len) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    int ps = prompt_starts ? prompt_starts[b] : 0;
+    if (ps < 0) ps = 0;
+    if (ps > P_len) ps = P_len;
+    slot_off[b] = b * P_len + ps;
+    slot_len[b] = P_len - ps;
+}
+
 // Copy prefill K, V (B, nkv, P_len, d) into KV cache slots [0..P_len-1] of layer l (stride T_max).
 __global__ void llm_kv_store_prefill_kernel(
         llm_t* __restrict__ k_cache, llm_t* __restrict__ v_cache,
@@ -87,8 +99,8 @@ __global__ void llm_kv_store_append_kernel(
 }
 
 // Fused Ragged-Varlen QKV prep + direct KV-cache append: processes ONLY the `N_tot` real tokens!
-// Applies bias + optional QK-Norm + split-half RoPE at `tok_pos[i]`, writes Q (N_tot, nh, d),
-// and directly appends K/V into k_cache/v_cache[tok_slot[i], kvh, tok_pos[i], d] (0 pf_K/pf_V round-trip!).
+// Applies bias + optional QK-Norm + partial/full split-half RoPE at `tok_pos[i]`, writes Q (N_tot, nh, d),
+// optional attn_gate_out (N_tot, nh*d), and directly appends K/V into k_cache/v_cache[tok_slot[i], kvh, tok_pos[i], d].
 __global__ void llm_qkv_prep_varlen_append_kernel(
         llm_t* __restrict__ Q_var,           // (N_tot, nh, d)
         llm_t* __restrict__ k_cache,         // (max_B, nkv, T_max, d)
@@ -100,7 +112,8 @@ __global__ void llm_qkv_prep_varlen_append_kernel(
         const float* __restrict__ rope_inv_freq,
         const int* __restrict__ tok_slot,    // (N_tot,) slot index in [0..max_B-1]
         const int* __restrict__ tok_pos,     // (N_tot,) position in [0..T_max-1]
-        int N_tot, int nh, int nkv, int T_max, int d, float rms_eps) {
+        int N_tot, int nh, int nkv, int T_max, int d, float rms_eps,
+        llm_t* __restrict__ attn_gate_out = nullptr, int rotary_dim = 0, int norm_add_one = 0) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp_id >= N_tot * nh) return;
@@ -112,20 +125,32 @@ __global__ void llm_qkv_prep_varlen_append_kernel(
     bool do_kv = (h < nkv) && (pos >= 0 && pos < T_max);
 
     int q_dim = nh * d;
+    int q_stride = attn_gate_out ? (2 * d) : d;
+    int q_proj_dim = nh * q_stride;
     int kv_dim = nkv * d;
-    int qkv_dim = q_dim + 2 * kv_dim;
-    int half = d >> 1;
+    int qkv_dim = q_proj_dim + 2 * kv_dim;
+    int rot_d = (rotary_dim > 0 && rotary_dim <= d) ? rotary_dim : d;
+    int rot_half = rot_d >> 1;
 
-    const llm_t* q_src = qkv + (long)i * qkv_dim + (long)h * d;
-    const llm_t* k_src = qkv + (long)i * qkv_dim + q_dim + (long)h * d;
+    const llm_t* q_src = qkv + (long)i * qkv_dim + (long)h * q_stride;
+    const llm_t* k_src = qkv + (long)i * qkv_dim + q_proj_dim + (long)h * d;
     const llm_t* v_src = k_src + kv_dim;
-    const llm_t* bq = b_qkv ? (b_qkv + (long)h * d) : nullptr;
-    const llm_t* bk = b_qkv ? (b_qkv + q_dim + (long)h * d) : nullptr;
-    const llm_t* bv = b_qkv ? (b_qkv + q_dim + kv_dim + (long)h * d) : nullptr;
+    const llm_t* bq = b_qkv ? (b_qkv + (long)h * q_stride) : nullptr;
+    const llm_t* bk = b_qkv ? (b_qkv + q_proj_dim + (long)h * d) : nullptr;
+    const llm_t* bv = b_qkv ? (b_qkv + q_proj_dim + kv_dim + (long)h * d) : nullptr;
 
     llm_t* q_dst = Q_var + ((long)i * nh + h) * d;
     llm_t* k_dst = do_kv ? (k_cache + (((long)slot * nkv + h) * T_max + pos) * d) : nullptr;
     llm_t* v_dst = do_kv ? (v_cache + (((long)slot * nkv + h) * T_max + pos) * d) : nullptr;
+
+    if (attn_gate_out != nullptr) {
+        llm_t* g_dst = attn_gate_out + (long)i * q_dim + (long)h * d;
+        const llm_t* g_src = q_src + d;
+        for (int j = lane; j < d; j += 32) {
+            float gv = llm_to_f32(g_src[j]) + (bq ? llm_to_f32(bq[d + j]) : 0.0f);
+            g_dst[j] = llm_from_f32(gv);
+        }
+    }
 
     float rq = 1.0f, rk = 1.0f;
     if (q_norm_w != nullptr) {
@@ -143,32 +168,60 @@ __global__ void llm_qkv_prep_varlen_append_kernel(
     }
 
     float pos_f = (float)pos;
-    for (int p = lane; p < half; p += 32) {
+    for (int p = lane; p < rot_half; p += 32) {
         float ang = pos_f * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
         float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
-        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
+        float q1 = llm_to_f32(q_src[p + rot_half]) + (bq ? llm_to_f32(bq[p + rot_half]) : 0.0f);
         if (q_norm_w != nullptr) {
-            q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
-            q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + half]);
+            if (norm_add_one) {
+                q0 = llm_to_f32(llm_from_f32((q0 * rq) * (1.0f + llm_to_f32(q_norm_w[p]))));
+                q1 = llm_to_f32(llm_from_f32((q1 * rq) * (1.0f + llm_to_f32(q_norm_w[p + rot_half]))));
+            } else {
+                q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
+                q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + rot_half]);
+            }
         }
-        q_dst[p]        = llm_from_f32(q0 * cs - q1 * sn);
-        q_dst[p + half] = llm_from_f32(q1 * cs + q0 * sn);
+        q_dst[p]            = llm_from_f32(q0 * cs - q1 * sn);
+        q_dst[p + rot_half] = llm_from_f32(q1 * cs + q0 * sn);
 
         if (do_kv) {
             float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
-            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
+            float k1 = llm_to_f32(k_src[p + rot_half]) + (bk ? llm_to_f32(bk[p + rot_half]) : 0.0f);
             if (k_norm_w != nullptr) {
-                k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
-                k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + half]);
+                if (norm_add_one) {
+                    k0 = llm_to_f32(llm_from_f32((k0 * rk) * (1.0f + llm_to_f32(k_norm_w[p]))));
+                    k1 = llm_to_f32(llm_from_f32((k1 * rk) * (1.0f + llm_to_f32(k_norm_w[p + rot_half]))));
+                } else {
+                    k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
+                    k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + rot_half]);
+                }
             }
-            k_dst[p]        = llm_from_f32(k0 * cs - k1 * sn);
-            k_dst[p + half] = llm_from_f32(k1 * cs + k0 * sn);
-
-            v_dst[p]        = llm_from_f32(llm_to_f32(v_src[p]) + (bv ? llm_to_f32(bv[p]) : 0.0f));
-            v_dst[p + half] = llm_from_f32(llm_to_f32(v_src[p + half]) + (bv ? llm_to_f32(bv[p + half]) : 0.0f));
+            k_dst[p]            = llm_from_f32(k0 * cs - k1 * sn);
+            k_dst[p + rot_half] = llm_from_f32(k1 * cs + k0 * sn);
+        }
+    }
+    for (int j = rot_d + lane; j < d; j += 32) {
+        float qv = llm_to_f32(q_src[j]) + (bq ? llm_to_f32(bq[j]) : 0.0f);
+        if (q_norm_w != nullptr) {
+            qv = norm_add_one ? ((qv * rq) * (1.0f + llm_to_f32(q_norm_w[j])))
+                              : (llm_to_f32(llm_from_f32(qv * rq)) * llm_to_f32(q_norm_w[j]));
+        }
+        q_dst[j] = llm_from_f32(qv);
+        if (do_kv) {
+            float kv = llm_to_f32(k_src[j]) + (bk ? llm_to_f32(bk[j]) : 0.0f);
+            if (k_norm_w != nullptr) {
+                kv = norm_add_one ? ((kv * rk) * (1.0f + llm_to_f32(k_norm_w[j])))
+                                  : (llm_to_f32(llm_from_f32(kv * rk)) * llm_to_f32(k_norm_w[j]));
+            }
+            k_dst[j] = llm_from_f32(kv);
+        }
+    }
+    if (do_kv) {
+        for (int j = lane; j < d; j += 32) {
+            v_dst[j] = llm_from_f32(llm_to_f32(v_src[j]) + (bv ? llm_to_f32(bv[j]) : 0.0f));
         }
     }
 }
@@ -188,8 +241,8 @@ __global__ void __launch_bounds__(256) llm_flash_prefill_append_varlen_kernel(
         int B, int nh, int nkv, int max_cl, int T_max, int d) {
     constexpr int BQ = 8;
     constexpr int BK = 16;
-    __shared__ llm_t s_K[BK][128];
-    __shared__ llm_t s_V[BK][128];
+    __shared__ llm_t s_K[BK][D_ELEMS * 32];
+    __shared__ llm_t s_V[BK][D_ELEMS * 32];
 
     int num_qt = (max_cl + BQ - 1) / BQ;
     int blk = blockIdx.x;
@@ -404,8 +457,8 @@ __global__ void llm_mt_decode_advance_kernel(int* __restrict__ pos_b,
     }
 }
 
-// Single-token decode QKV prep: bias + optional QK-Norm(gamma) + split-half RoPE at effective position
-// `pos - prompt_starts[b]`, writing Q_cur (B, nh, d) and appending K/V into k_cache/v_cache at slot `pos`.
+// Single-token decode QKV prep: bias + optional QK-Norm(gamma / 1+gamma) + partial/full RoPE at effective position
+// `pos - prompt_starts[b]`, writing Q_cur (B, nh, d), optional attn_gate_out (B, nh*d), and appending K/V into cache.
 // Supports per-batch dynamic position `pos_b_d[b]` for variable-length multi-turn rollouts!
 __global__ void llm_decode_qkv_append_kernel(
         llm_t* __restrict__ Q_cur,
@@ -415,7 +468,8 @@ __global__ void llm_decode_qkv_append_kernel(
         const float* __restrict__ rope_inv_freq, const int* __restrict__ prompt_starts,
         int B, int nh, int nkv, int T_max, int d,
         float rms_eps, int pos_val, const int* pos_d = nullptr,
-        const int* pos_b_d = nullptr, const unsigned char* finished = nullptr) {
+        const int* pos_b_d = nullptr, const unsigned char* finished = nullptr,
+        llm_t* __restrict__ attn_gate_out = nullptr, int rotary_dim = 0, int norm_add_one = 0) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp_id >= B * nh) return;
@@ -428,20 +482,32 @@ __global__ void llm_decode_qkv_append_kernel(
     bool do_kv = (h < nkv);
 
     int q_dim = nh * d;
+    int q_stride = attn_gate_out ? (2 * d) : d;
+    int q_proj_dim = nh * q_stride;
     int kv_dim = nkv * d;
-    int qkv_dim = q_dim + 2 * kv_dim;
-    int half = d >> 1;
+    int qkv_dim = q_proj_dim + 2 * kv_dim;
+    int rot_d = (rotary_dim > 0 && rotary_dim <= d) ? rotary_dim : d;
+    int rot_half = rot_d >> 1;
 
-    const llm_t* q_src = qkv + (long)b * qkv_dim + (long)h * d;
-    const llm_t* k_src = qkv + (long)b * qkv_dim + q_dim + (long)h * d;
+    const llm_t* q_src = qkv + (long)b * qkv_dim + (long)h * q_stride;
+    const llm_t* k_src = qkv + (long)b * qkv_dim + q_proj_dim + (long)h * d;
     const llm_t* v_src = k_src + kv_dim;
-    const llm_t* bq = b_qkv ? (b_qkv + (long)h * d) : nullptr;
-    const llm_t* bk = b_qkv ? (b_qkv + q_dim + (long)h * d) : nullptr;
-    const llm_t* bv = b_qkv ? (b_qkv + q_dim + kv_dim + (long)h * d) : nullptr;
+    const llm_t* bq = b_qkv ? (b_qkv + (long)h * q_stride) : nullptr;
+    const llm_t* bk = b_qkv ? (b_qkv + q_proj_dim + (long)h * d) : nullptr;
+    const llm_t* bv = b_qkv ? (b_qkv + q_proj_dim + kv_dim + (long)h * d) : nullptr;
 
     llm_t* q_dst = Q_cur + ((long)b * nh + h) * d;
     llm_t* k_dst = k_cache + (((long)b * nkv + h) * T_max + pos) * d;
     llm_t* v_dst = v_cache + (((long)b * nkv + h) * T_max + pos) * d;
+
+    if (attn_gate_out != nullptr) {
+        llm_t* g_dst = attn_gate_out + (long)b * q_dim + (long)h * d;
+        const llm_t* g_src = q_src + d;
+        for (int i = lane; i < d; i += 32) {
+            float gv = llm_to_f32(g_src[i]) + (bq ? llm_to_f32(bq[d + i]) : 0.0f);
+            g_dst[i] = llm_from_f32(gv);
+        }
+    }
 
     float rq = 1.0f, rk = 1.0f;
     if (q_norm_w != nullptr) {
@@ -460,37 +526,65 @@ __global__ void llm_decode_qkv_append_kernel(
 
     int ps = prompt_starts ? prompt_starts[b] : 0;
     float pos_eff = (float)(pos > ps ? (pos - ps) : 0);
-    for (int p = lane; p < half; p += 32) {
+    for (int p = lane; p < rot_half; p += 32) {
         float ang = pos_eff * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
         float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
-        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
+        float q1 = llm_to_f32(q_src[p + rot_half]) + (bq ? llm_to_f32(bq[p + rot_half]) : 0.0f);
         if (q_norm_w != nullptr) {
-            q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
-            q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + half]);
+            if (norm_add_one) {
+                q0 = llm_to_f32(llm_from_f32((q0 * rq) * (1.0f + llm_to_f32(q_norm_w[p]))));
+                q1 = llm_to_f32(llm_from_f32((q1 * rq) * (1.0f + llm_to_f32(q_norm_w[p + rot_half]))));
+            } else {
+                q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
+                q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + rot_half]);
+            }
         }
-        q_dst[p]        = llm_from_f32(q0 * cs - q1 * sn);
-        q_dst[p + half] = llm_from_f32(q1 * cs + q0 * sn);
+        q_dst[p]            = llm_from_f32(q0 * cs - q1 * sn);
+        q_dst[p + rot_half] = llm_from_f32(q1 * cs + q0 * sn);
 
         if (do_kv) {
             float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
-            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
+            float k1 = llm_to_f32(k_src[p + rot_half]) + (bk ? llm_to_f32(bk[p + rot_half]) : 0.0f);
             if (k_norm_w != nullptr) {
-                k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
-                k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + half]);
+                if (norm_add_one) {
+                    k0 = llm_to_f32(llm_from_f32((k0 * rk) * (1.0f + llm_to_f32(k_norm_w[p]))));
+                    k1 = llm_to_f32(llm_from_f32((k1 * rk) * (1.0f + llm_to_f32(k_norm_w[p + rot_half]))));
+                } else {
+                    k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
+                    k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + rot_half]);
+                }
             }
-            k_dst[p]        = llm_from_f32(k0 * cs - k1 * sn);
-            k_dst[p + half] = llm_from_f32(k1 * cs + k0 * sn);
-
-            v_dst[p]        = llm_from_f32(llm_to_f32(v_src[p]) + (bv ? llm_to_f32(bv[p]) : 0.0f));
-            v_dst[p + half] = llm_from_f32(llm_to_f32(v_src[p + half]) + (bv ? llm_to_f32(bv[p + half]) : 0.0f));
+            k_dst[p]            = llm_from_f32(k0 * cs - k1 * sn);
+            k_dst[p + rot_half] = llm_from_f32(k1 * cs + k0 * sn);
+        }
+    }
+    for (int i = rot_d + lane; i < d; i += 32) {
+        float qv = llm_to_f32(q_src[i]) + (bq ? llm_to_f32(bq[i]) : 0.0f);
+        if (q_norm_w != nullptr) {
+            qv = norm_add_one ? ((qv * rq) * (1.0f + llm_to_f32(q_norm_w[i])))
+                              : (llm_to_f32(llm_from_f32(qv * rq)) * llm_to_f32(q_norm_w[i]));
+        }
+        q_dst[i] = llm_from_f32(qv);
+        if (do_kv) {
+            float kv = llm_to_f32(k_src[i]) + (bk ? llm_to_f32(bk[i]) : 0.0f);
+            if (k_norm_w != nullptr) {
+                kv = norm_add_one ? ((kv * rk) * (1.0f + llm_to_f32(k_norm_w[i])))
+                                  : (llm_to_f32(llm_from_f32(kv * rk)) * llm_to_f32(k_norm_w[i]));
+            }
+            k_dst[i] = llm_from_f32(kv);
+        }
+    }
+    if (do_kv) {
+        for (int i = lane; i < d; i += 32) {
+            v_dst[i] = llm_from_f32(llm_to_f32(v_src[i]) + (bv ? llm_to_f32(bv[i]) : 0.0f));
         }
     }
 }
 
-// 4-Warp Split-K FlashDecoding kernel (supports D_ELEMS = d/32 <= 4 -> d up to 128, any GQA group!).
+// 4-Warp Split-K FlashDecoding kernel (supports D_ELEMS = d/32 <= 8 -> d up to 256, any GQA group!).
 // When S == 1 (1 block per (b, h)), all 4 warps stripe over [0..pos] in parallel and merge in smem directly to out!
 // When S > 1 (Split-K across S blocks per (b, h) for small B / long context), writes partial (m, l, acc) for merge kernel.
 template <int D_ELEMS>
@@ -508,7 +602,7 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
     constexpr int WARPS = 4;
     __shared__ float s_m[WARPS];
     __shared__ float s_l[WARPS];
-    __shared__ float s_acc[WARPS][128]; // supports d up to 128
+    __shared__ float s_acc[WARPS][D_ELEMS * 32]; // supports d up to 256
 
     int split_id = blockIdx.x % S;
     int bh = blockIdx.x / S;
@@ -968,42 +1062,62 @@ struct LLMGenerator {
     int max_B = 0;
     int max_T = 0;
     int max_splits = 8;
+    int num_full_layers = 0;
+    int num_lin_layers = 0;
+    std::vector<int> layer_full_idx;
+    std::vector<int> layer_lin_idx;
 
     LLMAllocator alloc;
-    llm_t* kv_cache = nullptr;  // (L, 2, max_B, nkv, max_T, d)
-    llm_t* x_cur = nullptr;     // (max_B, H)
-    llm_t* x_nxt = nullptr;     // (max_B, H)
-    llm_t* u1 = nullptr;        // (max_B, H)
-    llm_t* qkv = nullptr;       // (max_B, qkv_dim)
-    llm_t* Q_cur = nullptr;     // (max_B, nh, d)
-    llm_t* o_flat = nullptr;    // (max_B, q_dim)
-    llm_t* x_mid = nullptr;     // (max_B, H)
-    llm_t* u2 = nullptr;        // (max_B, H)
-    llm_t* ffn_pre = nullptr;   // (max_B, 2*F)
-    llm_t* ffn_act = nullptr;   // (max_B, F)
-    llm_t* tmp_h = nullptr;     // (max_B, H)
-    llm_t* h_last = nullptr;    // (max_B, H)
-    llm_t* logits = nullptr;    // (max_B, V)
-    float* part_acc = nullptr;  // (max_B, nh, max_splits, d)
-    float* part_ml = nullptr;   // (max_B, nh, max_splits, 2)
+    llm_t* kv_cache = nullptr;      // (num_full_layers, 2, max_B, nkv, max_T, d)
+    float* gdn_S_cache = nullptr;   // (num_lin_layers, max_B, nv, dk, dv) FP32 recurrent state!
+    llm_t* gdn_conv_cache = nullptr;// (num_lin_layers, max_B, conv_dim, 3) causal conv1d state!
+    llm_t* x_cur = nullptr;         // (max_B, H)
+    llm_t* x_nxt = nullptr;         // (max_B, H)
+    llm_t* u1 = nullptr;            // (max_B, H)
+    llm_t* qkv = nullptr;           // (max_B, qkv_dim)
+    llm_t* Q_cur = nullptr;         // (max_B, nh, d)
+    llm_t* attn_gate = nullptr;     // (max_B, q_dim) optional (Qwen3.5)
+    llm_t* o_flat = nullptr;        // (max_B, q_dim)
+    // Decode GDN scratch
+    llm_t* gdn_qkv = nullptr;       // (max_B, conv_dim)
+    llm_t* gdn_conv_out = nullptr;  // (max_B, conv_dim)
+    llm_t* gdn_z = nullptr;         // (max_B, val_dim)
+    llm_t* gdn_ba = nullptr;        // (max_B, 2*nv)
+    llm_t* gdn_o = nullptr;         // (max_B, val_dim)
+    llm_t* x_mid = nullptr;         // (max_B, H)
+    llm_t* u2 = nullptr;            // (max_B, H)
+    llm_t* ffn_pre = nullptr;       // (max_B, 2*F)
+    llm_t* ffn_act = nullptr;       // (max_B, F)
+    llm_t* tmp_h = nullptr;         // (max_B, H)
+    llm_t* h_last = nullptr;        // (max_B, H)
+    llm_t* logits = nullptr;        // (max_B, V)
+    float* part_acc = nullptr;      // (max_B, nh, max_splits, d)
+    float* part_ml = nullptr;       // (max_B, nh, max_splits, 2)
     // Prefill scratch (reused per layer -> tiny VRAM!)
-    llm_t* pf_x = nullptr;      // (max_B * max_T, H)
-    llm_t* pf_u = nullptr;      // (max_B * max_T, H)
-    llm_t* pf_qkv = nullptr;    // (max_B * max_T, qkv_dim)
-    llm_t* pf_Q = nullptr;      // (max_B, nh, max_T, d)
-    llm_t* pf_K = nullptr;      // (max_B, nkv, max_T, d)
-    llm_t* pf_V = nullptr;      // (max_B, nkv, max_T, d)
-    float* pf_lse = nullptr;    // (max_B, nh, max_T)
-    llm_t* pf_P = nullptr;      // (max_B, nh, max_T, max_T) only if !use_flash
-    llm_t* pf_tmp_o = nullptr;  // (max_B, nh, max_T, d) only if !use_flash
-    llm_t* pf_o = nullptr;      // (max_B * max_T, q_dim)
-    llm_t* pf_xmid = nullptr;   // (max_B * max_T, H)
-    llm_t* pf_fpre = nullptr;   // (max_B * max_T, 2*F)
-    llm_t* pf_fact = nullptr;   // (max_B * max_T, F)
-    llm_t* pf_tmph = nullptr;   // (max_B * max_T, H)
-    llm_t* pf_lora_tmp = nullptr; // (max_B * max_T, 3*r)
-    int*   pf_doc_ids = nullptr;  // (max_B * max_T,)
-    int*   pf_pos_ids = nullptr;  // (max_B * max_T,)
+    llm_t* pf_x = nullptr;          // (max_B * pf_max_T, H)
+    llm_t* pf_u = nullptr;          // (max_B * pf_max_T, H)
+    llm_t* pf_qkv = nullptr;        // (max_B * pf_max_T, qkv_dim)
+    llm_t* pf_Q = nullptr;          // (max_B, nh, pf_max_T, d)
+    llm_t* pf_K = nullptr;          // (max_B, nkv, pf_max_T, d)
+    llm_t* pf_V = nullptr;          // (max_B, nkv, pf_max_T, d)
+    llm_t* pf_attn_gate = nullptr;  // (max_B * pf_max_T, q_dim) optional
+    float* pf_lse = nullptr;        // (max_B, nh, pf_max_T)
+    llm_t* pf_P = nullptr;          // (max_B, nh, pf_max_T, pf_max_T) only if !use_flash
+    llm_t* pf_tmp_o = nullptr;      // (max_B, nh, pf_max_T, d) only if !use_flash
+    llm_t* pf_o = nullptr;          // (max_B * pf_max_T, q_dim)
+    // Prefill GDN scratch
+    llm_t* pf_gdn_qkv = nullptr;      // (max_B * pf_max_T, conv_dim)
+    llm_t* pf_gdn_conv_out = nullptr; // (max_B * pf_max_T, conv_dim)
+    llm_t* pf_gdn_z = nullptr;        // (max_B * pf_max_T, val_dim)
+    llm_t* pf_gdn_ba = nullptr;       // (max_B * pf_max_T, 2*nv)
+    llm_t* pf_gdn_o = nullptr;        // (max_B * pf_max_T, val_dim)
+    llm_t* pf_xmid = nullptr;       // (max_B * pf_max_T, H)
+    llm_t* pf_fpre = nullptr;       // (max_B * pf_max_T, 2*F)
+    llm_t* pf_fact = nullptr;       // (max_B * pf_max_T, F)
+    llm_t* pf_tmph = nullptr;       // (max_B * pf_max_T, H)
+    llm_t* pf_lora_tmp = nullptr;   // (max_B * pf_max_T, 3*r)
+    int*   pf_doc_ids = nullptr;    // (max_B * pf_max_T,)
+    int*   pf_pos_ids = nullptr;    // (max_B * pf_max_T,)
     // Persistent device buffers for zero-malloc, CUDA-graphed batched generation
     int*   d_prompt = nullptr;       // (max_B * pf_max_T,)
     int*   d_cur = nullptr;          // (max_B,)
@@ -1041,20 +1155,66 @@ struct LLMGenerator {
         pf_max_T = pf_T;
         use_decode_graph = enable_decode_graph;
         const auto& c = m->cfg;
-        LLM_CHECK(c.head_dim <= 128, "LLMGenerator FlashDecoding currently supports head_dim <= 128");
+        LLM_CHECK(c.head_dim <= 256, "LLMGenerator FlashDecoding supports head_dim <= 256");
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
-        use_flash = m->be->use_ampere_fa && LLM_USE_BF16 && (d == 64 || d == 128);
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
+        int nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
+        use_flash = m->be->use_ampere_fa && LLM_USE_BF16 && (d == 64 || d == 128 || d == 256);
+
+        layer_full_idx.assign((size_t)L, -1);
+        layer_lin_idx.assign((size_t)L, -1);
+        num_full_layers = 0;
+        num_lin_layers = 0;
+        for (int l = 0; l < L; l++) {
+            if (c.is_linear_layer(l)) layer_lin_idx[l] = num_lin_layers++;
+            else                      layer_full_idx[l] = num_full_layers++;
+        }
 
         size_t N_pf = (size_t)max_B * pf_T;
-        alloc.reg(&kv_cache, (size_t)L * 2 * max_B * nkv * max_T * d);
+        if (num_full_layers > 0) {
+            alloc.reg(&kv_cache, (size_t)num_full_layers * 2 * max_B * nkv * max_T * d);
+        }
+        if (num_lin_layers > 0) {
+            alloc.reg(&gdn_S_cache, (size_t)num_lin_layers * max_B * nv * dk * dv);
+            alloc.reg(&gdn_conv_cache, (size_t)num_lin_layers * max_B * conv_dim * 3);
+            alloc.reg(&gdn_qkv, (size_t)max_B * conv_dim);
+            alloc.reg(&gdn_conv_out, (size_t)max_B * conv_dim);
+            alloc.reg(&gdn_z, (size_t)max_B * val_dim);
+            alloc.reg(&gdn_ba, (size_t)max_B * (size_t)(2 * nv));
+            alloc.reg(&gdn_o, (size_t)max_B * val_dim);
+            alloc.reg(&pf_gdn_qkv, N_pf * conv_dim);
+            alloc.reg(&pf_gdn_conv_out, N_pf * conv_dim);
+            alloc.reg(&pf_gdn_z, N_pf * val_dim);
+            alloc.reg(&pf_gdn_ba, N_pf * (size_t)(2 * nv));
+            alloc.reg(&pf_gdn_o, N_pf * val_dim);
+        }
         alloc.reg(&x_cur, (size_t)max_B * H);
         alloc.reg(&x_nxt, (size_t)max_B * H);
         alloc.reg(&u1, (size_t)max_B * H);
-        alloc.reg(&qkv, (size_t)max_B * qkv_dim);
-        alloc.reg(&Q_cur, (size_t)max_B * nh * d);
-        alloc.reg(&o_flat, (size_t)max_B * q_dim);
+        if (num_full_layers > 0) {
+            alloc.reg(&qkv, (size_t)max_B * qkv_dim);
+            alloc.reg(&Q_cur, (size_t)max_B * nh * d);
+            alloc.reg(&o_flat, (size_t)max_B * q_dim);
+            alloc.reg(&part_acc, (size_t)max_B * nh * max_splits * d);
+            alloc.reg(&part_ml, (size_t)max_B * nh * max_splits * 2);
+            if (c.has_attn_gate) {
+                alloc.reg(&attn_gate, (size_t)max_B * q_dim);
+                alloc.reg(&pf_attn_gate, N_pf * q_dim);
+            }
+            alloc.reg(&pf_qkv, N_pf * qkv_dim);
+            alloc.reg(&pf_Q, (size_t)max_B * nh * pf_T * d);
+            alloc.reg(&pf_K, (size_t)max_B * nkv * pf_T * d);
+            alloc.reg(&pf_V, (size_t)max_B * nkv * pf_T * d);
+            if (use_flash) {
+                alloc.reg(&pf_lse, (size_t)max_B * nh * pf_T);
+            } else {
+                alloc.reg(&pf_P, (size_t)max_B * nh * pf_T * pf_T);
+                alloc.reg(&pf_tmp_o, (size_t)max_B * nh * pf_T * d);
+            }
+            alloc.reg(&pf_o, N_pf * q_dim);
+        }
         alloc.reg(&x_mid, (size_t)max_B * H);
         alloc.reg(&u2, (size_t)max_B * H);
         alloc.reg(&ffn_pre, (size_t)max_B * 2 * F);
@@ -1062,22 +1222,9 @@ struct LLMGenerator {
         alloc.reg(&tmp_h, (size_t)max_B * H);
         alloc.reg(&h_last, (size_t)max_B * H);
         alloc.reg(&logits, (size_t)max_B * V);
-        alloc.reg(&part_acc, (size_t)max_B * nh * max_splits * d);
-        alloc.reg(&part_ml, (size_t)max_B * nh * max_splits * 2);
 
         alloc.reg(&pf_x, N_pf * H);
         alloc.reg(&pf_u, N_pf * H);
-        alloc.reg(&pf_qkv, N_pf * qkv_dim);
-        alloc.reg(&pf_Q, (size_t)max_B * nh * pf_T * d);
-        alloc.reg(&pf_K, (size_t)max_B * nkv * pf_T * d);
-        alloc.reg(&pf_V, (size_t)max_B * nkv * pf_T * d);
-        if (use_flash) {
-            alloc.reg(&pf_lse, (size_t)max_B * nh * pf_T);
-        } else {
-            alloc.reg(&pf_P, (size_t)max_B * nh * pf_T * pf_T);
-            alloc.reg(&pf_tmp_o, (size_t)max_B * nh * pf_T * d);
-        }
-        alloc.reg(&pf_o, N_pf * q_dim);
         alloc.reg(&pf_xmid, N_pf * H);
         alloc.reg(&pf_fpre, N_pf * 2 * F);
         alloc.reg(&pf_fact, N_pf * F);
@@ -1103,6 +1250,27 @@ struct LLMGenerator {
         LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&gen_stream, cudaStreamNonBlocking));
     }
 
+    void zero_gdn_slots(uint64_t slot_mask, cudaStream_t stream) {
+        if (num_lin_layers == 0 || slot_mask == 0) return;
+        const auto& c = m->cfg;
+        size_t s_per_slot = (size_t)c.lin_num_v_heads * c.lin_head_k_dim * c.lin_head_v_dim;
+        size_t c_per_slot = (size_t)c.lin_conv_dim() * 3;
+        size_t total_s = (size_t)num_lin_layers * s_per_slot;
+        size_t total_c = (size_t)num_lin_layers * c_per_slot;
+        size_t max_n = (total_s > total_c) ? total_s : total_c;
+        llm_gdn_zero_slots_kernel<<<llm_grid((long)max_n), LLM_BLOCK_SIZE, 0, stream>>>(
+            gdn_S_cache, gdn_conv_cache, num_lin_layers, max_B, slot_mask, s_per_slot, c_per_slot);
+    }
+
+    void zero_all_gdn_state(cudaStream_t stream) {
+        if (num_lin_layers == 0) return;
+        const auto& c = m->cfg;
+        size_t s_tot = (size_t)num_lin_layers * max_B * c.lin_num_v_heads * c.lin_head_k_dim * c.lin_head_v_dim;
+        size_t c_tot = (size_t)num_lin_layers * max_B * c.lin_conv_dim() * 3;
+        LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache, 0, s_tot * sizeof(float), stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(gdn_conv_cache, 0, c_tot * sizeof(llm_t), stream));
+    }
+
     void lora_fwd_gen(const llm_t* X, const llm_t* A, const llm_t* B_w, llm_t* Y,
             int M, int Out, int In, int ld_Y, int col_off, cudaStream_t stream) {
         if (!A || !B_w || m->bypass_lora) return;
@@ -1112,18 +1280,22 @@ struct LLMGenerator {
         m->be->gemm_ex(false, true, M, Out, r, pf_lora_tmp, r, B_w, r, Y + col_off, ld_Y, stream, sc, 1.0f);
     }
 
-    // Parallel prompt prefill: tokens_d (B, P_len) -> fills kv_cache[.., 0..P_len-1] and computes logits (B, V) at P_len-1.
+    // Parallel prompt prefill: tokens_d (B, P_len) -> fills kv_cache[.., 0..P_len-1] & gdn state and computes logits (B, V) at P_len-1.
     // Supports left-padded variable-length prompts via optional prompt_starts_d (B,).
     void prefill(const int* tokens_d, int B, int P_len, cudaStream_t stream,
             const int* prompt_starts_d = nullptr) {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
-        int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
-        int group = c.group_size();
+        int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
+        int F = c.intermediate_size, group = c.group_size();
+        int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
         int N = B * P_len;
         float scale = 1.0f / sqrtf((float)d);
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
+        size_t gdn_S_layer_stride = (size_t)max_B * nv * dk * dv;
+        size_t gdn_c_layer_stride = (size_t)max_B * conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
 
         const int* doc_ptr = nullptr;
@@ -1134,71 +1306,127 @@ struct LLMGenerator {
             doc_ptr = pf_doc_ids;
             pos_ptr = pf_pos_ids;
         }
+        if (num_lin_layers > 0) {
+            zero_all_gdn_state(stream);
+            llm_build_prefill_gdn_spans_kernel<<<llm_grid(B), LLM_BLOCK_SIZE, 0, stream>>>(
+                d_slot_off, d_chunk_len, prompt_starts_d, B, P_len);
+        }
 
         bool async_nf4 = m->is_qlora && (N > LLM_NF4_FUSED_MAX_B);
-        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layer_first_q(0), stream);
 
         llm_embed_fwd_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
             pf_x, m->embed, tokens_d, N, H);
 
         for (int l = 0; l < L; l++) {
             const LLMLayerWeights& w = m->layers[l];
-            llm_t* k_layer = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
-            llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
+            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream, c.norm_add_one);
 
-            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N, H, c.rms_norm_eps, stream);
-            if (async_nf4) {
-                m->nf4_wait(0, stream);
-                m->nf4_prefetch(1, w.q_o, stream);
-                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N, qkv_dim, H, stream);
+            if (c.is_linear_layer(l)) {
+                int li = layer_lin_idx[l];
+                float* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
+                llm_t* conv_layer = gdn_conv_cache + (size_t)li * gdn_c_layer_stride;
+
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_in_z, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_gdn_qkv, N, conv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_in_qkv, w.q_in_qkv, pf_gdn_qkv, N, conv_dim, H, stream, &w.fp8_in_qkv, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, pf_gdn_qkv, N, conv_dim, H, conv_dim, 0, stream);
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[1], pf_gdn_z, N, val_dim, H, stream);
+                    m->nf4_prefetch(1, w.q_out_proj, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_in_z, w.q_in_z, pf_gdn_z, N, val_dim, H, stream, &w.fp8_in_z, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_z, m->lora[l].B_in_z, pf_gdn_z, N, val_dim, H, val_dim, 0, stream);
+
+                m->be->linear_fwd(pf_u, w.w_in_ba, pf_gdn_ba, N, 2 * nv, H, stream);
+
+                llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                    pf_gdn_conv_out, conv_layer, pf_gdn_qkv, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim);
+                launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
+                    d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
+                    pf_gdn_o, pf_gdn_o, pf_gdn_z, w.gdn_norm, N, nv, dv, c.rms_norm_eps);
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(pf_gdn_o, m->q_dequant_buf[1], pf_tmph, N, H, val_dim, stream);
+                } else {
+                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N, H, val_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
-                m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
-            }
-            if (do_lora) {
-                m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_dim, kv_dim, stream);
-            }
-            llm_qkv_prep_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
-                pf_Q, pf_K, pf_V, nullptr, nullptr, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, pos_ptr, B, P_len, nh, nkv, d, c.rms_norm_eps, 0);
-            llm_kv_store_prefill_kernel<<<llm_grid((long)B * nkv * P_len * d), LLM_BLOCK_SIZE, 0, stream>>>(
-                k_layer, v_layer, pf_K, pf_V, B, nkv, P_len, max_T, d);
+                int fi = layer_full_idx[l];
+                llm_t* k_layer = kv_cache + ((size_t)fi * 2 + 0) * kv_layer_stride;
+                llm_t* v_layer = kv_cache + ((size_t)fi * 2 + 1) * kv_layer_stride;
+
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_o, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N, qkv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
+                }
+                if (do_lora) {
+                    m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_proj_dim, kv_dim, stream);
+                }
+                llm_qkv_prep_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
+                    pf_Q, pf_K, pf_V, nullptr, nullptr, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
+                    m->rope_inv_freq, pos_ptr, B, P_len, nh, nkv, d, c.rms_norm_eps, 0,
+                    c.has_attn_gate ? pf_attn_gate : nullptr, c.eff_rotary_dim(), c.norm_add_one);
+                llm_kv_store_prefill_kernel<<<llm_grid((long)B * nkv * P_len * d), LLM_BLOCK_SIZE, 0, stream>>>(
+                    k_layer, v_layer, pf_K, pf_V, B, nkv, P_len, max_T, d);
 
 #if !defined(LLM_PRECISION_FLOAT)
-            if (use_flash) {
-                launch_llm_flash_fwd(pf_o, pf_lse, pf_Q, pf_K, pf_V, doc_ptr, B, nh, nkv, P_len, d, scale, stream);
-            } else
+                if (use_flash) {
+                    launch_llm_flash_fwd(pf_o, pf_lse, pf_Q, pf_K, pf_V, doc_ptr, B, nh, nkv, P_len, d, scale, stream);
+                } else
 #endif
-            {
-                long long s_td = (long long)P_len * d;
-                long long s_tt = (long long)P_len * P_len;
-                int BKV = B * nkv;
-                for (int g = 0; g < group; g++) {
-                    m->be->gemm_strided_batched(false, true, P_len, P_len, d,
-                        pf_Q + (long)g * s_td, (long long)group * s_td,
-                        pf_K, s_td, pf_P + (long)g * s_tt, (long long)group * s_tt,
-                        BKV, stream, scale, 0.0f);
+                {
+                    long long s_td = (long long)P_len * d;
+                    long long s_tt = (long long)P_len * P_len;
+                    int BKV = B * nkv;
+                    for (int g = 0; g < group; g++) {
+                        m->be->gemm_strided_batched(false, true, P_len, P_len, d,
+                            pf_Q + (long)g * s_td, (long long)group * s_td,
+                            pf_K, s_td, pf_P + (long)g * s_tt, (long long)group * s_tt,
+                            BKV, stream, scale, 0.0f);
+                    }
+                    llm_causal_softmax_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
+                        pf_P, pf_P, doc_ptr, B, nh, P_len);
+                    for (int g = 0; g < group; g++) {
+                        m->be->gemm_strided_batched(false, false, P_len, d, P_len,
+                            pf_P + (long)g * s_tt, (long long)group * s_tt,
+                            pf_V, s_td, pf_tmp_o + (long)g * s_td, (long long)group * s_td,
+                            BKV, stream, 1.0f, 0.0f);
+                    }
+                    llm_heads_to_flat_kernel<<<llm_grid((long)N * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                        pf_o, pf_tmp_o, B, nh, P_len, d);
                 }
-                llm_causal_softmax_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
-                    pf_P, pf_P, doc_ptr, B, nh, P_len);
-                for (int g = 0; g < group; g++) {
-                    m->be->gemm_strided_batched(false, false, P_len, d, P_len,
-                        pf_P + (long)g * s_tt, (long long)group * s_tt,
-                        pf_V, s_td, pf_tmp_o + (long)g * s_td, (long long)group * s_td,
-                        BKV, stream, 1.0f, 0.0f);
-                }
-                llm_heads_to_flat_kernel<<<llm_grid((long)N * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    pf_o, pf_tmp_o, B, nh, P_len, d);
-            }
 
-            if (async_nf4) {
-                m->nf4_wait(1, stream);
-                m->nf4_prefetch(0, w.q_gate_up, stream);
-                m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N, H, q_dim, stream);
-            } else {
-                m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                if (c.has_attn_gate) {
+                    llm_attn_gate_fwd_kernel<<<llm_grid((long)N * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                        pf_o, pf_o, pf_attn_gate, (long)N * q_dim);
+                }
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N, H, q_dim, stream);
+                } else {
+                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
-            if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
-            launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream);
 
             if (async_nf4) {
                 m->nf4_wait(0, stream);
@@ -1213,7 +1441,7 @@ struct LLMGenerator {
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
             if (async_nf4) {
                 m->nf4_wait(1, stream);
-                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N, H, F, stream);
             } else {
                 m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream, &w.fp8_down, max_B * pf_max_T);
@@ -1224,7 +1452,7 @@ struct LLMGenerator {
 
         // Only compute final RMSNorm + LM Head on the last prompt token!
         llm_gather_last_tok_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(tmp_h, pf_x, B, P_len, H);
-        launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, H, c.rms_norm_eps, stream);
+        launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, H, c.rms_norm_eps, stream, c.norm_add_one);
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
@@ -1235,8 +1463,13 @@ struct LLMGenerator {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
-        int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
+        int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
+        int F = c.intermediate_size;
+        int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
+        size_t gdn_S_layer_stride = (size_t)max_B * nv * dk * dv;
+        size_t gdn_c_layer_stride = (size_t)max_B * conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
         bool async_nf4 = m->is_qlora && (B > LLM_NF4_FUSED_MAX_B);
 
@@ -1247,54 +1480,108 @@ struct LLMGenerator {
         if (B * nh * 2 < m->be->sm_count && ref_pos >= 512) S = 16;
         if (S > max_splits) S = max_splits;
 
-        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layer_first_q(0), stream);
 
         llm_embed_fwd_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, m->embed, cur_tokens_d, B, H);
 
         for (int l = 0; l < L; l++) {
             const LLMLayerWeights& w = m->layers[l];
-            llm_t* k_layer = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
-            llm_t* v_layer = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
+            launch_llm_rmsnorm_fwd(u1, nullptr, x_cur, w.norm1, B, H, c.rms_norm_eps, stream, c.norm_add_one);
 
-            launch_llm_rmsnorm_fwd(u1, nullptr, x_cur, w.norm1, B, H, c.rms_norm_eps, stream);
-            if (async_nf4) {
-                m->nf4_wait(0, stream);
-                m->nf4_prefetch(1, w.q_o, stream);
-                m->be->linear_fwd(u1, m->q_dequant_buf[0], qkv, B, qkv_dim, H, stream);
-            } else {
-                m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream, &w.fp8_qkv, max_B);
-            }
-            if (do_lora) {
-                m->lora_qkv_fwd(u1, m->lora[l], pf_lora_tmp, qkv, B, H, q_dim, kv_dim, stream);
-            }
-            llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
-                Q_cur, k_layer, v_layer, qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps,
-                pos, pos_d, pos_b_d, finished_d);
+            if (c.is_linear_layer(l)) {
+                int li = layer_lin_idx[l];
+                float* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
+                llm_t* conv_layer = gdn_conv_cache + (size_t)li * gdn_c_layer_stride;
 
-            if (d <= 64) {
-                llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
-                    B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
-            } else {
-                llm_flash_decode_kernel<4><<<B * nh * S, 128, 0, stream>>>(
-                    o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
-                    B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
-            }
-            if (S > 1) {
-                llm_flash_decode_merge_kernel<<<B * nh, d, 0, stream>>>(
-                    o_flat, part_acc, part_ml, B, nh, d, S);
-            }
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_in_z, stream);
+                    m->be->linear_fwd(u1, m->q_dequant_buf[0], gdn_qkv, B, conv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(u1, w.w_in_qkv, w.q_in_qkv, gdn_qkv, B, conv_dim, H, stream, &w.fp8_in_qkv, max_B);
+                }
+                if (do_lora) lora_fwd_gen(u1, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, gdn_qkv, B, conv_dim, H, conv_dim, 0, stream);
 
-            if (async_nf4) {
-                m->nf4_wait(1, stream);
-                m->nf4_prefetch(0, w.q_gate_up, stream);
-                m->be->linear_fwd(o_flat, m->q_dequant_buf[1], tmp_h, B, H, q_dim, stream);
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->be->linear_fwd(u1, m->q_dequant_buf[1], gdn_z, B, val_dim, H, stream);
+                    m->nf4_prefetch(1, w.q_out_proj, stream);
+                } else {
+                    m->weight_linear_fwd(u1, w.w_in_z, w.q_in_z, gdn_z, B, val_dim, H, stream, &w.fp8_in_z, max_B);
+                }
+                if (do_lora) lora_fwd_gen(u1, m->lora[l].A_in_z, m->lora[l].B_in_z, gdn_z, B, val_dim, H, val_dim, 0, stream);
+
+                m->be->linear_fwd(u1, w.w_in_ba, gdn_ba, B, 2 * nv, H, stream);
+
+                llm_gdn_conv1d_silu_decode_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                    gdn_conv_out, conv_layer, gdn_qkv, w.w_conv1d, B, conv_dim, finished_d);
+                launch_llm_gdn_recurrent(gdn_o, S_layer, gdn_conv_out, gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
+                    nullptr, nullptr, B, nk, nv, dk, dv, stream, finished_d);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256, 0, stream>>>(
+                    gdn_o, gdn_o, gdn_z, w.gdn_norm, B, nv, dv, c.rms_norm_eps);
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(gdn_o, m->q_dequant_buf[1], tmp_h, B, H, val_dim, stream);
+                } else {
+                    m->weight_linear_fwd(gdn_o, w.w_out_proj, w.q_out_proj, tmp_h, B, H, val_dim, stream, &w.fp8_out_proj, max_B);
+                }
+                if (do_lora) lora_fwd_gen(gdn_o, m->lora[l].A_out, m->lora[l].B_out, tmp_h, B, H, val_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
-                m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream, &w.fp8_o, max_B);
+                int fi = layer_full_idx[l];
+                llm_t* k_layer = kv_cache + ((size_t)fi * 2 + 0) * kv_layer_stride;
+                llm_t* v_layer = kv_cache + ((size_t)fi * 2 + 1) * kv_layer_stride;
+
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_o, stream);
+                    m->be->linear_fwd(u1, m->q_dequant_buf[0], qkv, B, qkv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream, &w.fp8_qkv, max_B);
+                }
+                if (do_lora) {
+                    m->lora_qkv_fwd(u1, m->lora[l], pf_lora_tmp, qkv, B, H, q_proj_dim, kv_dim, stream);
+                }
+                llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
+                    Q_cur, k_layer, v_layer, qkv, w.b_qkv, w.q_norm, w.k_norm,
+                    m->rope_inv_freq, prompt_starts_d, B, nh, nkv, max_T, d, c.rms_norm_eps,
+                    pos, pos_d, pos_b_d, finished_d,
+                    c.has_attn_gate ? attn_gate : nullptr, c.eff_rotary_dim(), c.norm_add_one);
+
+                if (d <= 64) {
+                    llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
+                        o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
+                        B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
+                } else if (d <= 128) {
+                    llm_flash_decode_kernel<4><<<B * nh * S, 128, 0, stream>>>(
+                        o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
+                        B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
+                } else {
+                    llm_flash_decode_kernel<8><<<B * nh * S, 128, 0, stream>>>(
+                        o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
+                        B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d);
+                }
+                if (S > 1) {
+                    llm_flash_decode_merge_kernel<<<B * nh, d, 0, stream>>>(
+                        o_flat, part_acc, part_ml, B, nh, d, S);
+                }
+                if (c.has_attn_gate) {
+                    llm_attn_gate_fwd_kernel<<<llm_grid((long)B * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                        o_flat, o_flat, attn_gate, (long)B * q_dim);
+                }
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(o_flat, m->q_dequant_buf[1], tmp_h, B, H, q_dim, stream);
+                } else {
+                    m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream, &w.fp8_o, max_B);
+                }
+                if (do_lora) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
-            if (do_lora) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
-            launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream);
 
             if (async_nf4) {
                 m->nf4_wait(0, stream);
@@ -1309,7 +1596,7 @@ struct LLMGenerator {
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(B, F), LLM_BLOCK_SIZE, 0, stream>>>(ffn_act, ffn_pre, B, F);
             if (async_nf4) {
                 m->nf4_wait(1, stream);
-                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(ffn_act, m->q_dequant_buf[1], tmp_h, B, H, F, stream);
             } else {
                 m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream, &w.fp8_down, max_B);
@@ -1318,11 +1605,11 @@ struct LLMGenerator {
             llm_add_tensors_kernel<<<llm_vec8_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, x_mid, tmp_h, (long)B * H);
         }
 
-        launch_llm_rmsnorm_fwd(h_last, nullptr, x_cur, m->final_norm, B, H, c.rms_norm_eps, stream);
+        launch_llm_rmsnorm_fwd(h_last, nullptr, x_cur, m->final_norm, B, H, c.rms_norm_eps, stream, c.norm_add_one);
         m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
     }
 
-    // Ragged-Varlen Multi-Turn KV-cache append: processes ONLY the `N_tot = sum(h_slot_len)` real tokens
+    // Ragged-Varlen Multi-Turn KV/GDN-cache append: processes ONLY the `N_tot = sum(h_slot_len)` real tokens
     // (zero padding waste across finished or uneven slots!) with fused QKV-prep-append & async NF4 overlap!
     void prefill_append_ragged(const int* h_toks, const int* h_tok_slot, const int* h_pos_ids,
             const int* h_start_pos, const int* h_slot_off, const int* h_slot_len,
@@ -1332,9 +1619,14 @@ struct LLMGenerator {
         const auto& c = m->cfg;
         int L = c.num_layers, H = c.hidden_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
-        int q_dim = c.q_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
+        int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
+        int F = c.intermediate_size;
+        int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
         size_t kv_slot_stride = (size_t)nkv * max_T * d;
+        size_t gdn_S_slot_stride = (size_t)nv * dk * dv;
+        size_t gdn_c_slot_stride = (size_t)conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
         bool async_nf4 = m->is_qlora && (N_tot > LLM_NF4_FUSED_MAX_B);
 
@@ -1345,7 +1637,7 @@ struct LLMGenerator {
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_slot_off, h_slot_off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_chunk_len, h_slot_len, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layers[0].q_qkv, stream);
+        if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layer_first_q(0), stream);
 
         llm_embed_fwd_kernel<<<llm_grid((long)N_tot * H), LLM_BLOCK_SIZE, 0, stream>>>(
             pf_x, m->embed, d_prompt, N_tot, H);
@@ -1353,43 +1645,96 @@ struct LLMGenerator {
         int num_qt = (max_cl + 7) / 8;
         for (int l = 0; l < L; l++) {
             const LLMLayerWeights& w = m->layers[l];
-            llm_t* k_layer_base = kv_cache + ((size_t)l * 2 + 0) * kv_layer_stride;
-            llm_t* v_layer_base = kv_cache + ((size_t)l * 2 + 1) * kv_layer_stride;
-            llm_t* k_layer = k_layer_base + (size_t)slot_offset * kv_slot_stride;
-            llm_t* v_layer = v_layer_base + (size_t)slot_offset * kv_slot_stride;
+            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N_tot, H, c.rms_norm_eps, stream, c.norm_add_one);
 
-            launch_llm_rmsnorm_fwd(pf_u, nullptr, pf_x, w.norm1, N_tot, H, c.rms_norm_eps, stream);
-            if (async_nf4) {
-                m->nf4_wait(0, stream);
-                m->nf4_prefetch(1, w.q_o, stream);
-                m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N_tot, qkv_dim, H, stream);
-            } else {
-                m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N_tot, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
-            }
-            if (do_lora) {
-                m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N_tot, H, q_dim, kv_dim, stream);
-            }
-            llm_qkv_prep_varlen_append_kernel<<<(N_tot * nh + 7) / 8, 256, 0, stream>>>(
-                pf_Q, k_layer_base, v_layer_base, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
-                m->rope_inv_freq, pf_tok_slot, pf_pos_ids, N_tot, nh, nkv, max_T, d, c.rms_norm_eps);
+            if (c.is_linear_layer(l)) {
+                int li = layer_lin_idx[l];
+                float* S_layer = gdn_S_cache + ((size_t)li * max_B + (size_t)slot_offset) * gdn_S_slot_stride;
+                llm_t* conv_layer = gdn_conv_cache + ((size_t)li * max_B + (size_t)slot_offset) * gdn_c_slot_stride;
 
-            if (d <= 64) {
-                llm_flash_prefill_append_varlen_kernel<2><<<B * nh * num_qt, 256, 0, stream>>>(
-                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
-            } else {
-                llm_flash_prefill_append_varlen_kernel<4><<<B * nh * num_qt, 256, 0, stream>>>(
-                    pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
-            }
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_in_z, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_gdn_qkv, N_tot, conv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_in_qkv, w.q_in_qkv, pf_gdn_qkv, N_tot, conv_dim, H, stream, &w.fp8_in_qkv, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, pf_gdn_qkv, N_tot, conv_dim, H, conv_dim, 0, stream);
 
-            if (async_nf4) {
-                m->nf4_wait(1, stream);
-                m->nf4_prefetch(0, w.q_gate_up, stream);
-                m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, q_dim, stream);
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[1], pf_gdn_z, N_tot, val_dim, H, stream);
+                    m->nf4_prefetch(1, w.q_out_proj, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_in_z, w.q_in_z, pf_gdn_z, N_tot, val_dim, H, stream, &w.fp8_in_z, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_z, m->lora[l].B_in_z, pf_gdn_z, N_tot, val_dim, H, val_dim, 0, stream);
+
+                m->be->linear_fwd(pf_u, w.w_in_ba, pf_gdn_ba, N_tot, 2 * nv, H, stream);
+
+                llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                    pf_gdn_conv_out, conv_layer, pf_gdn_qkv, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim);
+                launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
+                    d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256, 0, stream>>>(
+                    pf_gdn_o, pf_gdn_o, pf_gdn_z, w.gdn_norm, N_tot, nv, dv, c.rms_norm_eps);
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(pf_gdn_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, val_dim, stream);
+                } else {
+                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N_tot, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N_tot, H, val_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
-                m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N_tot, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                int fi = layer_full_idx[l];
+                llm_t* k_layer_base = kv_cache + ((size_t)fi * 2 + 0) * kv_layer_stride;
+                llm_t* v_layer_base = kv_cache + ((size_t)fi * 2 + 1) * kv_layer_stride;
+                llm_t* k_layer = k_layer_base + (size_t)slot_offset * kv_slot_stride;
+                llm_t* v_layer = v_layer_base + (size_t)slot_offset * kv_slot_stride;
+
+                if (async_nf4) {
+                    m->nf4_wait(0, stream);
+                    m->nf4_prefetch(1, w.q_o, stream);
+                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N_tot, qkv_dim, H, stream);
+                } else {
+                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N_tot, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
+                }
+                if (do_lora) {
+                    m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N_tot, H, q_proj_dim, kv_dim, stream);
+                }
+                llm_qkv_prep_varlen_append_kernel<<<(N_tot * nh + 7) / 8, 256, 0, stream>>>(
+                    pf_Q, k_layer_base, v_layer_base, pf_qkv, w.b_qkv, w.q_norm, w.k_norm,
+                    m->rope_inv_freq, pf_tok_slot, pf_pos_ids, N_tot, nh, nkv, max_T, d, c.rms_norm_eps,
+                    c.has_attn_gate ? pf_attn_gate : nullptr, c.eff_rotary_dim(), c.norm_add_one);
+
+                if (d <= 64) {
+                    llm_flash_prefill_append_varlen_kernel<2><<<B * nh * num_qt, 256, 0, stream>>>(
+                        pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
+                } else if (d <= 128) {
+                    llm_flash_prefill_append_varlen_kernel<4><<<B * nh * num_qt, 256, 0, stream>>>(
+                        pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
+                } else {
+                    llm_flash_prefill_append_varlen_kernel<8><<<B * nh * num_qt, 256, 0, stream>>>(
+                        pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
+                }
+                if (c.has_attn_gate) {
+                    llm_attn_gate_fwd_kernel<<<llm_grid((long)N_tot * q_dim), LLM_BLOCK_SIZE, 0, stream>>>(
+                        pf_o, pf_o, pf_attn_gate, (long)N_tot * q_dim);
+                }
+
+                if (async_nf4) {
+                    m->nf4_wait(1, stream);
+                    m->nf4_prefetch(0, w.q_gate_up, stream);
+                    m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, q_dim, stream);
+                } else {
+                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N_tot, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                }
+                if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N_tot, H, q_dim, H, 0, stream);
+                launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
-            if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N_tot, H, q_dim, H, 0, stream);
-            launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream);
 
             if (async_nf4) {
                 m->nf4_wait(0, stream);
@@ -1404,7 +1749,7 @@ struct LLMGenerator {
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N_tot, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N_tot, F);
             if (async_nf4) {
                 m->nf4_wait(1, stream);
-                if (l + 1 < L) m->nf4_prefetch(0, m->layers[l + 1].q_qkv, stream);
+                if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N_tot, H, F, stream);
             } else {
                 m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N_tot, H, F, stream, &w.fp8_down, max_B * pf_max_T);
@@ -1421,11 +1766,22 @@ struct LLMGenerator {
     void broadcast_prefix_kv(int src_slot, uint64_t dst_mask, int prefix_len, bool copy_tmp_h, cudaStream_t stream) {
         if (dst_mask == 0 || prefix_len <= 0) return;
         const auto& c = m->cfg;
-        long total = (long)c.num_layers * 2 * c.num_kv_heads * prefix_len * c.head_dim;
-        long grid_n = (!LLM_USE_BF16 || (c.head_dim & 7) != 0) ? total : (total >> 3);
-        llm_kv_broadcast_prefix_kernel<<<llm_grid(grid_n), LLM_BLOCK_SIZE, 0, stream>>>(
-            kv_cache, c.num_layers, max_B, c.num_kv_heads, max_T, c.head_dim,
-            src_slot, dst_mask, prefix_len);
+        if (num_full_layers > 0) {
+            long total = (long)num_full_layers * 2 * c.num_kv_heads * prefix_len * c.head_dim;
+            long grid_n = (!LLM_USE_BF16 || (c.head_dim & 7) != 0) ? total : (total >> 3);
+            llm_kv_broadcast_prefix_kernel<<<llm_grid(grid_n), LLM_BLOCK_SIZE, 0, stream>>>(
+                kv_cache, num_full_layers, max_B, c.num_kv_heads, max_T, c.head_dim,
+                src_slot, dst_mask, prefix_len);
+        }
+        if (num_lin_layers > 0) {
+            size_t s_per_slot = (size_t)c.lin_num_v_heads * c.lin_head_k_dim * c.lin_head_v_dim;
+            size_t c_per_slot = (size_t)c.lin_conv_dim() * 3;
+            size_t total_s = (size_t)num_lin_layers * s_per_slot;
+            size_t total_c = (size_t)num_lin_layers * c_per_slot;
+            size_t max_n = (total_s > total_c) ? total_s : total_c;
+            llm_gdn_broadcast_state_kernel<<<llm_grid((long)max_n), LLM_BLOCK_SIZE, 0, stream>>>(
+                gdn_S_cache, gdn_conv_cache, num_lin_layers, max_B, src_slot, dst_mask, s_per_slot, c_per_slot);
+        }
         if (copy_tmp_h) {
             llm_broadcast_h_slot_kernel<<<llm_grid(c.hidden_size), LLM_BLOCK_SIZE, 0, stream>>>(
                 tmp_h, c.hidden_size, src_slot, dst_mask);
@@ -1477,6 +1833,8 @@ struct LLMGenerator {
                     if (lim_b - 1 < cap) cap = lim_b - 1;
                     int k = 0;
                     while (k < cap && traj_toks[b][(size_t)k] == traj_toks[s][(size_t)k]) k++;
+                    // For DeltaNet layers, recurrent state is at kv_synced[s], so live-slot reuse requires full match!
+                    if (num_lin_layers > 0 && k != kv_synced[s]) continue;
                     if (k > best_len) { best_len = k; best_src = s; }
                 }
                 if (best_src >= 0) {
@@ -1487,7 +1845,7 @@ struct LLMGenerator {
             }
 
             // 0b. If >= 2 fresh slots remain with kv_synced==0, compute their longest common prefix,
-            //     prefill it ONCE at B=1 into fresh[0], and broadcast KV (+ tmp_h) to all fresh slots!
+            //     prefill it ONCE at B=1 into fresh[0], and broadcast KV + GDN state (+ tmp_h) to all fresh slots!
             std::vector<int> fresh;
             for (int b = 0; b < B; b++) {
                 if (!ep_done[b] && kv_synced[b] == 0 && !traj_toks[b].empty()) fresh.push_back(b);
@@ -1504,6 +1862,7 @@ struct LLMGenerator {
                     lcp = k;
                 }
                 if (lcp >= 32) {
+                    if (num_lin_layers > 0) zero_gdn_slots(1ULL << src, gen_stream);
                     int pos = 0;
                     while (pos < lcp) {
                         int C = (lcp - pos <= pf_max_T) ? (lcp - pos) : pf_max_T;
@@ -1520,6 +1879,29 @@ struct LLMGenerator {
                     broadcast_prefix_kv(src, dmask, lcp, true, gen_stream);
                     for (int b : fresh) kv_synced[b] = lcp;
                     did_sync = true;
+                }
+            }
+        }
+
+        // Zero DeltaNet state for any remaining fresh slots (kv_synced == 0) before ragged prefill!
+        if (num_lin_layers > 0) {
+            if (B <= 64) {
+                uint64_t zmask = 0ULL;
+                for (int b = 0; b < B; b++) {
+                    if (!ep_done[b] && kv_synced[b] == 0 && !traj_toks[b].empty()) zmask |= (1ULL << b);
+                }
+                if (zmask) zero_gdn_slots(zmask, gen_stream);
+            } else {
+                const auto& c = m->cfg;
+                size_t s_per = (size_t)c.lin_num_v_heads * c.lin_head_k_dim * c.lin_head_v_dim;
+                size_t c_per = (size_t)c.lin_conv_dim() * 3;
+                for (int b = 0; b < B; b++) {
+                    if (!ep_done[b] && kv_synced[b] == 0 && !traj_toks[b].empty()) {
+                        for (int li = 0; li < num_lin_layers; li++) {
+                            LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache + ((size_t)li * max_B + b) * s_per, 0, s_per * sizeof(float), gen_stream));
+                            LLM_CUDA_CHECK(cudaMemsetAsync(gdn_conv_cache + ((size_t)li * max_B + b) * c_per, 0, c_per * sizeof(llm_t), gen_stream));
+                        }
+                    }
                 }
             }
         }
@@ -1567,7 +1949,7 @@ struct LLMGenerator {
         }
         if (did_sync) {
             const auto& c = m->cfg;
-            launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, c.hidden_size, c.rms_norm_eps, gen_stream);
+            launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, c.hidden_size, c.rms_norm_eps, gen_stream, c.norm_add_one);
             m->be->linear_fwd(h_last, m->lm_head, logits, B, c.vocab_size, c.hidden_size, gen_stream);
         }
 

@@ -275,4 +275,29 @@ struct LLMBackend {
             batch_count,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
+
+    // FP32 Strided-batched GEMM (used by exact FP32 Gated DeltaNet chunkwise WY/UT algorithm!)
+    void gemm_strided_batched_f32(bool trans_a, bool trans_b, int M, int N, int K,
+            const float* A, long long stride_a,
+            const float* B, long long stride_b,
+            float* C, long long stride_c,
+            int batch_count, cudaStream_t stream,
+            float alpha = 1.0f, float beta = 0.0f) const {
+        if (M == 0 || N == 0 || K == 0 || batch_count == 0) return;
+        cublasOperation_t op_b = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_a = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+        int lda = trans_a ? M : K;
+        int ldb = trans_b ? K : N;
+        int ldc = N;
+        LLM_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        LLM_CUBLAS_CHECK(cublasSgemmStridedBatched(
+            cublas, op_b, op_a,
+            N, M, K,
+            &alpha,
+            B, ldb, stride_b,
+            A, lda, stride_a,
+            &beta,
+            C, ldc, stride_c,
+            batch_count));
+    }
 };

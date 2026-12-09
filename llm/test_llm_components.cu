@@ -62,16 +62,26 @@ static void cmd_lora_parity(const char* mod_p, const char* bat_p, const char* lo
     FILE* lf = fopen(lora_p, "rb");
     LLM_CHECK(lf != nullptr, "failed to open lora_init");
     int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
-    int q_dim = cfg.q_dim(), kv_dim = cfg.kv_dim();
+    int q_dim = cfg.q_dim(), q_proj_dim = cfg.q_proj_dim(), kv_dim = cfg.kv_dim();
+    int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
     for (int l = 0; l < L; l++) {
-        load_f32_to_llm(lf, m.lora[l].Aq, (size_t)rank * H);
-        load_f32_to_llm(lf, m.lora[l].Bq, (size_t)q_dim * rank);
-        load_f32_to_llm(lf, m.lora[l].Ak, (size_t)rank * H);
-        load_f32_to_llm(lf, m.lora[l].Bk, (size_t)kv_dim * rank);
-        load_f32_to_llm(lf, m.lora[l].Av, (size_t)rank * H);
-        load_f32_to_llm(lf, m.lora[l].Bv, (size_t)kv_dim * rank);
-        load_f32_to_llm(lf, m.lora[l].Ao, (size_t)rank * q_dim);
-        load_f32_to_llm(lf, m.lora[l].Bo, (size_t)H * rank);
+        if (cfg.is_linear_layer(l)) {
+            load_f32_to_llm(lf, m.lora[l].A_in_qkv, (size_t)rank * H);
+            load_f32_to_llm(lf, m.lora[l].B_in_qkv, (size_t)conv_dim * rank);
+            load_f32_to_llm(lf, m.lora[l].A_in_z,   (size_t)rank * H);
+            load_f32_to_llm(lf, m.lora[l].B_in_z,   (size_t)val_dim * rank);
+            load_f32_to_llm(lf, m.lora[l].A_out,    (size_t)rank * val_dim);
+            load_f32_to_llm(lf, m.lora[l].B_out,    (size_t)H * rank);
+        } else {
+            load_f32_to_llm(lf, m.lora[l].Aq, (size_t)rank * H);
+            load_f32_to_llm(lf, m.lora[l].Bq, (size_t)q_proj_dim * rank);
+            load_f32_to_llm(lf, m.lora[l].Ak, (size_t)rank * H);
+            load_f32_to_llm(lf, m.lora[l].Bk, (size_t)kv_dim * rank);
+            load_f32_to_llm(lf, m.lora[l].Av, (size_t)rank * H);
+            load_f32_to_llm(lf, m.lora[l].Bv, (size_t)kv_dim * rank);
+            load_f32_to_llm(lf, m.lora[l].Ao, (size_t)rank * q_dim);
+            load_f32_to_llm(lf, m.lora[l].Bo, (size_t)H * rank);
+        }
         load_f32_to_llm(lf, m.lora[l].Ag, (size_t)rank * H);
         load_f32_to_llm(lf, m.lora[l].Bg, (size_t)F * rank);
         load_f32_to_llm(lf, m.lora[l].Au, (size_t)rank * H);
@@ -98,14 +108,23 @@ static void cmd_lora_parity(const char* mod_p, const char* bat_p, const char* lo
     LLM_CHECK(of != nullptr, "failed to open out");
     LLM_FWRITE(&mean_loss, sizeof(float), 1, of);
     for (int l = 0; l < L; l++) {
-        dump_f32_gpu(of, m.lora_grads[l].Aq, (size_t)rank * H);
-        dump_f32_gpu(of, m.lora_grads[l].Bq, (size_t)q_dim * rank);
-        dump_f32_gpu(of, m.lora_grads[l].Ak, (size_t)rank * H);
-        dump_f32_gpu(of, m.lora_grads[l].Bk, (size_t)kv_dim * rank);
-        dump_f32_gpu(of, m.lora_grads[l].Av, (size_t)rank * H);
-        dump_f32_gpu(of, m.lora_grads[l].Bv, (size_t)kv_dim * rank);
-        dump_f32_gpu(of, m.lora_grads[l].Ao, (size_t)rank * q_dim);
-        dump_f32_gpu(of, m.lora_grads[l].Bo, (size_t)H * rank);
+        if (cfg.is_linear_layer(l)) {
+            dump_f32_gpu(of, m.lora_grads[l].A_in_qkv, (size_t)rank * H);
+            dump_f32_gpu(of, m.lora_grads[l].B_in_qkv, (size_t)conv_dim * rank);
+            dump_f32_gpu(of, m.lora_grads[l].A_in_z,   (size_t)rank * H);
+            dump_f32_gpu(of, m.lora_grads[l].B_in_z,   (size_t)val_dim * rank);
+            dump_f32_gpu(of, m.lora_grads[l].A_out,    (size_t)rank * val_dim);
+            dump_f32_gpu(of, m.lora_grads[l].B_out,    (size_t)H * rank);
+        } else {
+            dump_f32_gpu(of, m.lora_grads[l].Aq, (size_t)rank * H);
+            dump_f32_gpu(of, m.lora_grads[l].Bq, (size_t)q_proj_dim * rank);
+            dump_f32_gpu(of, m.lora_grads[l].Ak, (size_t)rank * H);
+            dump_f32_gpu(of, m.lora_grads[l].Bk, (size_t)kv_dim * rank);
+            dump_f32_gpu(of, m.lora_grads[l].Av, (size_t)rank * H);
+            dump_f32_gpu(of, m.lora_grads[l].Bv, (size_t)kv_dim * rank);
+            dump_f32_gpu(of, m.lora_grads[l].Ao, (size_t)rank * q_dim);
+            dump_f32_gpu(of, m.lora_grads[l].Bo, (size_t)H * rank);
+        }
         dump_f32_gpu(of, m.lora_grads[l].Ag, (size_t)rank * H);
         dump_f32_gpu(of, m.lora_grads[l].Bg, (size_t)F * rank);
         dump_f32_gpu(of, m.lora_grads[l].Au, (size_t)rank * H);

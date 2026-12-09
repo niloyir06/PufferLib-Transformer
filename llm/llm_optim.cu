@@ -9,6 +9,7 @@
 
 struct LLMParamEntry {
     llm_t* weight = nullptr;      // Device weight (BF16 or FP32)
+    float* weight_f32 = nullptr;  // Optional FP32-only device weight (e.g. DeltaNet A_log / dt_bias)
     float* grad_f32 = nullptr;    // Device grad in FP32 (exact grad accumulation for all params!)
     size_t elems = 0;
     int rows = 0, cols = 0;       // 2D shape for Muon (0 = 1D / AdamW only)
@@ -121,6 +122,27 @@ __global__ void llm_adamw_step_f32_grad_kernel(llm_t* __restrict__ w,
     w[i] = llm_from_f32(wi);
 }
 
+__global__ void llm_adamw_step_f32_weight_kernel(float* __restrict__ w,
+        float* __restrict__ master, float* __restrict__ m, float* __restrict__ v,
+        const float* __restrict__ g, size_t n,
+        float lr, float beta1, float beta2, float inv_bc1, float inv_bc2,
+        float eps, float wd, float grad_clip_scale) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gf = g[i] * grad_clip_scale;
+    float wi = master[i];
+    if (wd > 0.0f) wi *= (1.0f - lr * wd);
+    float mi = beta1 * m[i] + (1.0f - beta1) * gf;
+    float vi = beta2 * v[i] + (1.0f - beta2) * gf * gf;
+    m[i] = mi;
+    v[i] = vi;
+    float m_hat = mi * inv_bc1;
+    float v_hat = vi * inv_bc2;
+    wi -= lr * m_hat / (sqrtf(v_hat) + eps);
+    master[i] = wi;
+    w[i] = wi;
+}
+
 // Muon Nesterov momentum update from FP32 grad: buf = mu*buf + g; out = mu*buf + g (cast to llm_t for NS5 GEMMs)
 __global__ void llm_muon_momentum_kernel(float* __restrict__ buf, llm_t* __restrict__ X_out,
         const float* __restrict__ g, size_t n, float mu, float grad_clip_scale) {
@@ -183,7 +205,11 @@ struct LLMOptimizer {
 
     void add_param(llm_t* w, float* g_f32, size_t elems,
             int rows, int cols, bool decay, bool muon) {
-        entries.push_back({w, g_f32, elems, rows, cols, decay, muon});
+        entries.push_back({w, nullptr, g_f32, elems, rows, cols, decay, muon});
+    }
+
+    void add_param_f32(float* w_f32, float* g_f32, size_t elems, bool decay) {
+        entries.push_back({nullptr, w_f32, g_f32, elems, 0, 0, decay, false});
     }
 
     void init(LLMBackend* backend) {
@@ -212,8 +238,13 @@ struct LLMOptimizer {
 
         // Initialize FP32 master weights from loaded device weights
         for (int i = 0; i < np; i++) {
-            llm_init_master_kernel<<<llm_grid((long)entries[i].elems), LLM_BLOCK_SIZE>>>(
-                masters[i], entries[i].weight, entries[i].elems);
+            if (entries[i].weight_f32) {
+                LLM_CUDA_CHECK(cudaMemcpy(masters[i], entries[i].weight_f32,
+                    entries[i].elems * sizeof(float), cudaMemcpyDeviceToDevice));
+            } else {
+                llm_init_master_kernel<<<llm_grid((long)entries[i].elems), LLM_BLOCK_SIZE>>>(
+                    masters[i], entries[i].weight, entries[i].elems);
+            }
         }
 
         if (max_muon_elems > 0) {
@@ -279,9 +310,15 @@ struct LLMOptimizer {
             float wdi = e.decay ? wd : 0.0f;
             if (!e.use_muon) {
                 int g = llm_grid((long)e.elems);
-                llm_adamw_step_f32_grad_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
-                    e.weight, masters[i], m_bufs[i], v_bufs[i], e.grad_f32, e.elems,
-                    lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
+                if (e.weight_f32) {
+                    llm_adamw_step_f32_weight_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
+                        e.weight_f32, masters[i], m_bufs[i], v_bufs[i], e.grad_f32, e.elems,
+                        lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
+                } else {
+                    llm_adamw_step_f32_grad_kernel<<<g, LLM_BLOCK_SIZE, 0, stream>>>(
+                        e.weight, masters[i], m_bufs[i], v_bufs[i], e.grad_f32, e.elems,
+                        lr, beta1, beta2, inv_bc1, inv_bc2, eps, wdi, clip_scale);
+                }
             } else {
                 // Muon: Nesterov momentum + device-side Frobenius normalize (0 CPU syncs!) + 5-step NS
                 int R = e.rows, C = e.cols;
@@ -390,7 +427,10 @@ struct LLMOptimizer {
         LLM_CHECK(hdr.cfg.vocab_size == cfg.vocab_size && hdr.cfg.hidden_size == cfg.hidden_size &&
             hdr.cfg.num_layers == cfg.num_layers && hdr.cfg.num_heads == cfg.num_heads &&
             hdr.cfg.num_kv_heads == cfg.num_kv_heads && hdr.cfg.head_dim == cfg.head_dim &&
-            hdr.cfg.intermediate_size == cfg.intermediate_size,
+            hdr.cfg.intermediate_size == cfg.intermediate_size &&
+            hdr.cfg.norm_add_one == cfg.norm_add_one && hdr.cfg.has_attn_gate == cfg.has_attn_gate &&
+            hdr.cfg.full_attn_interval == cfg.full_attn_interval &&
+            hdr.cfg.lin_num_k_heads == cfg.lin_num_k_heads && hdr.cfg.lin_num_v_heads == cfg.lin_num_v_heads,
             "checkpoint model config mismatch");
         LLM_CHECK(hdr.perm_len == expected_perm_len, "checkpoint dataset size mismatch");
         if (hdr.perm_len > 0 && perm) {
@@ -413,8 +453,13 @@ struct LLMOptimizer {
 
         int np = (int)entries.size();
         for (int i = 0; i < np; i++) {
-            llm_sync_from_master_kernel<<<llm_grid((long)entries[i].elems), LLM_BLOCK_SIZE>>>(
-                entries[i].weight, masters[i], entries[i].elems);
+            if (entries[i].weight_f32) {
+                LLM_CUDA_CHECK(cudaMemcpy(entries[i].weight_f32, masters[i],
+                    entries[i].elems * sizeof(float), cudaMemcpyDeviceToDevice));
+            } else {
+                llm_sync_from_master_kernel<<<llm_grid((long)entries[i].elems), LLM_BLOCK_SIZE>>>(
+                    entries[i].weight, masters[i], entries[i].elems);
+            }
         }
         LLM_CUDA_CHECK(cudaDeviceSynchronize());
 

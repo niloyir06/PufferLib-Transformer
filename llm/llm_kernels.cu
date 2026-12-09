@@ -133,7 +133,7 @@ static inline int llm_vec8_grid(long n) {
 
 __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
         float* __restrict__ inv_rms_out, const llm_t* __restrict__ x,
-        const llm_t* __restrict__ gamma, int N, int H, float eps) {
+        const llm_t* __restrict__ gamma, int N, int H, float eps, int add_one = 0) {
     __shared__ float smem[32];
     int row = blockIdx.x;
     if (row >= N) return;
@@ -168,9 +168,14 @@ __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
             for (int k = 0; k < 4; k++) {
                 float2 fx = __bfloat1622float2(px[k]);
                 float2 fg = __bfloat1622float2(pg[k]);
-                __nv_bfloat162 xn = __floats2bfloat162_rn(fx.x * inv_rms, fx.y * inv_rms);
-                float2 fxn = __bfloat1622float2(xn);
-                px[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+                if (add_one) {
+                    // Qwen3.5 zero-centered RMSNorm: (x * inv_rms * (1 + w)).to(bf16) in FP32!
+                    px[k] = __floats2bfloat162_rn((fx.x * inv_rms) * (1.0f + fg.x), (fx.y * inv_rms) * (1.0f + fg.y));
+                } else {
+                    __nv_bfloat162 xn = __floats2bfloat162_rn(fx.x * inv_rms, fx.y * inv_rms);
+                    float2 fxn = __bfloat1622float2(xn);
+                    px[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+                }
             }
             y8[i] = vx;
         }
@@ -187,15 +192,19 @@ __global__ void llm_rmsnorm_fwd_kernel(llm_t* __restrict__ out,
 
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float v = llm_to_f32(xr[i]) * inv_rms;
-        float xn = llm_to_f32(llm_from_f32(v));
-        yr[i] = llm_from_f32(xn * llm_to_f32(gamma[i]));
+        if (add_one) {
+            yr[i] = llm_from_f32(v * (1.0f + llm_to_f32(gamma[i])));
+        } else {
+            float xn = llm_to_f32(llm_from_f32(v));
+            yr[i] = llm_from_f32(xn * llm_to_f32(gamma[i]));
+        }
     }
 }
 
 __global__ void llm_add_rmsnorm_fwd_kernel(llm_t* __restrict__ sum_out,
         llm_t* __restrict__ norm_out, float* __restrict__ inv_rms_out,
         const llm_t* __restrict__ a, const llm_t* __restrict__ b,
-        const llm_t* __restrict__ gamma, int N, int H, float eps) {
+        const llm_t* __restrict__ gamma, int N, int H, float eps, int add_one = 0) {
     __shared__ float smem[32];
     int row = blockIdx.x;
     if (row >= N) return;
@@ -240,9 +249,13 @@ __global__ void llm_add_rmsnorm_fwd_kernel(llm_t* __restrict__ sum_out,
             for (int k = 0; k < 4; k++) {
                 float2 fs = __bfloat1622float2(ps[k]);
                 float2 fg = __bfloat1622float2(pg[k]);
-                __nv_bfloat162 xn = __floats2bfloat162_rn(fs.x * inv_rms, fs.y * inv_rms);
-                float2 fxn = __bfloat1622float2(xn);
-                ps[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+                if (add_one) {
+                    ps[k] = __floats2bfloat162_rn((fs.x * inv_rms) * (1.0f + fg.x), (fs.y * inv_rms) * (1.0f + fg.y));
+                } else {
+                    __nv_bfloat162 xn = __floats2bfloat162_rn(fs.x * inv_rms, fs.y * inv_rms);
+                    float2 fxn = __bfloat1622float2(xn);
+                    ps[k] = __floats2bfloat162_rn(fxn.x * fg.x, fxn.y * fg.y);
+                }
             }
             n8[i] = vs;
         }
@@ -262,8 +275,12 @@ __global__ void llm_add_rmsnorm_fwd_kernel(llm_t* __restrict__ sum_out,
 
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float sf = llm_to_f32(sr[i]);
-        float xn = llm_to_f32(llm_from_f32(sf * inv_rms));
-        nr[i] = llm_from_f32(xn * llm_to_f32(gamma[i]));
+        if (add_one) {
+            nr[i] = llm_from_f32((sf * inv_rms) * (1.0f + llm_to_f32(gamma[i])));
+        } else {
+            float xn = llm_to_f32(llm_from_f32(sf * inv_rms));
+            nr[i] = llm_from_f32(xn * llm_to_f32(gamma[i]));
+        }
     }
 }
 
@@ -271,7 +288,7 @@ __global__ void llm_add_rmsnorm_fwd_kernel(llm_t* __restrict__ sum_out,
 __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
         const llm_t* __restrict__ dy, const llm_t* __restrict__ x,
         const llm_t* __restrict__ gamma, const float* __restrict__ inv_rms,
-        const llm_t* __restrict__ grad_res, int N, int H) {
+        const llm_t* __restrict__ grad_res, int N, int H, int add_one = 0) {
     __shared__ float smem[32];
     int row = blockIdx.x;
     if (row >= N) return;
@@ -280,6 +297,7 @@ __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
     const llm_t* rr = grad_res ? (grad_res + (long)row * H) : nullptr;
     llm_t* dxr = dx_out + (long)row * H;
     float r = inv_rms[row];
+    float g_off = add_one ? 1.0f : 0.0f;
 
     float dot = 0.0f;
 #if !defined(LLM_PRECISION_FLOAT)
@@ -300,7 +318,7 @@ __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
                 float2 fdy = __bfloat1622float2(pdy[k]);
                 float2 fx = __bfloat1622float2(px[k]);
                 float2 fg = __bfloat1622float2(pg[k]);
-                dot += (fdy.x * fg.x) * fx.x + (fdy.y * fg.y) * fx.y;
+                dot += (fdy.x * (fg.x + g_off)) * fx.x + (fdy.y * (fg.y + g_off)) * fx.y;
             }
         }
         dot = llm_block_sum(dot, smem);
@@ -317,8 +335,8 @@ __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
                 float2 fdy = __bfloat1622float2(pdy[k]);
                 float2 fx = __bfloat1622float2(px[k]);
                 float2 fg = __bfloat1622float2(pg[k]);
-                float d0 = r * (fdy.x * fg.x - coeff * fx.x);
-                float d1 = r * (fdy.y * fg.y - coeff * fx.y);
+                float d0 = r * (fdy.x * (fg.x + g_off) - coeff * fx.x);
+                float d1 = r * (fdy.y * (fg.y + g_off) - coeff * fx.y);
                 if (r8) {
                     float2 fr = __bfloat1622float2(pr[k]);
                     d0 += fr.x; d1 += fr.y;
@@ -331,14 +349,14 @@ __global__ void llm_rmsnorm_bwd_dx_kernel(llm_t* __restrict__ dx_out,
     }
 #endif
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float gd = llm_to_f32(dyr[i]) * llm_to_f32(gamma[i]);
+        float gd = llm_to_f32(dyr[i]) * (llm_to_f32(gamma[i]) + g_off);
         dot += gd * llm_to_f32(xr[i]);
     }
     dot = llm_block_sum(dot, smem);
     float coeff = (r * r / (float)H) * dot;
 
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float gd = llm_to_f32(dyr[i]) * llm_to_f32(gamma[i]);
+        float gd = llm_to_f32(dyr[i]) * (llm_to_f32(gamma[i]) + g_off);
         float dx = r * (gd - coeff * llm_to_f32(xr[i]));
         if (rr) dx += llm_to_f32(rr[i]);
         dxr[i] = llm_from_f32(dx);
@@ -364,23 +382,23 @@ __global__ void llm_rmsnorm_bwd_dgamma_kernel(float* __restrict__ d_gamma_f32,
 }
 
 static inline void launch_llm_rmsnorm_fwd(llm_t* out, float* inv_rms, const llm_t* x,
-        const llm_t* gamma, int N, int H, float eps, cudaStream_t stream) {
+        const llm_t* gamma, int N, int H, float eps, cudaStream_t stream, int add_one = 0) {
     int blk = (H <= 256) ? 128 : 256;
-    llm_rmsnorm_fwd_kernel<<<N, blk, 0, stream>>>(out, inv_rms, x, gamma, N, H, eps);
+    llm_rmsnorm_fwd_kernel<<<N, blk, 0, stream>>>(out, inv_rms, x, gamma, N, H, eps, add_one);
 }
 
 static inline void launch_llm_add_rmsnorm_fwd(llm_t* sum_out, llm_t* norm_out, float* inv_rms,
         const llm_t* a, const llm_t* b, const llm_t* gamma,
-        int N, int H, float eps, cudaStream_t stream) {
+        int N, int H, float eps, cudaStream_t stream, int add_one = 0) {
     int blk = (H <= 256) ? 128 : 256;
-    llm_add_rmsnorm_fwd_kernel<<<N, blk, 0, stream>>>(sum_out, norm_out, inv_rms, a, b, gamma, N, H, eps);
+    llm_add_rmsnorm_fwd_kernel<<<N, blk, 0, stream>>>(sum_out, norm_out, inv_rms, a, b, gamma, N, H, eps, add_one);
 }
 
 static inline void launch_llm_rmsnorm_bwd(llm_t* dx_out, float* d_gamma_f32,
         const llm_t* dy, const llm_t* x, const llm_t* gamma, const float* inv_rms,
-        const llm_t* grad_res, int N, int H, cudaStream_t stream) {
+        const llm_t* grad_res, int N, int H, cudaStream_t stream, int add_one = 0) {
     int blk = (H <= 256) ? 128 : 256;
-    llm_rmsnorm_bwd_dx_kernel<<<N, blk, 0, stream>>>(dx_out, dy, x, gamma, inv_rms, grad_res, N, H);
+    llm_rmsnorm_bwd_dx_kernel<<<N, blk, 0, stream>>>(dx_out, dy, x, gamma, inv_rms, grad_res, N, H, add_one);
     if (d_gamma_f32) {
         int warps_per_blk = 8;
         int grid = (H + warps_per_blk - 1) / warps_per_blk;
@@ -393,8 +411,9 @@ static inline void launch_llm_rmsnorm_bwd(llm_t* dx_out, float* d_gamma_f32,
 // 3. Fused QKV Bias + Optional Learnable QK-Norm + Split-Half RoPE (Fwd & Bwd)
 // ============================================================================
 
-// Layout: qkv_in (B*T, q_dim + 2*kv_dim) -> Q (B, nh, T, d), K (B, nkv, T, d), V (B, nkv, T, d).
-// Also optionally saves bias-added qkv back in-place (or leaves qkv_in unchanged if b_qkv == NULL).
+// Layout: qkv_in (B*T, q_proj_dim + 2*kv_dim) -> Q (B, nh, T, d), K (B, nkv, T, d), V (B, nkv, T, d).
+// Supports optional Qwen3.5 2x gated q_proj (unpacking [q_h(d), gate_h(d)] -> attn_gate_out),
+// partial RoPE (rotary_dim <= d), and zero-centered (1 + w) QK-Norm!
 // 1 warp per (b, h, t) head vector (supports d up to 256 cleanly).
 __global__ void llm_qkv_prep_fwd_kernel(
         llm_t* __restrict__ Q, llm_t* __restrict__ K, llm_t* __restrict__ V,
@@ -402,13 +421,13 @@ __global__ void llm_qkv_prep_fwd_kernel(
         const llm_t* __restrict__ qkv, const llm_t* __restrict__ b_qkv,
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
         const float* __restrict__ rope_inv_freq, const int* __restrict__ pos_ids,
-        int B, int T, int nh, int nkv, int d, float rms_eps, int pos_offset) {
+        int B, int T, int nh, int nkv, int d, float rms_eps, int pos_offset,
+        llm_t* __restrict__ attn_gate_out = nullptr, int rotary_dim = 0, int norm_add_one = 0) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int total_heads = B * nh * T;
     if (warp_id >= total_heads) return;
 
-    // t-inner mapping: coalesced writes to Q/K/V and warp-uniform h < nkv
     int t = warp_id % T;
     int bh = warp_id / T;
     int h = bh % nh;
@@ -417,20 +436,32 @@ __global__ void llm_qkv_prep_fwd_kernel(
     bool do_kv = (h < nkv);
 
     int q_dim = nh * d;
+    int q_stride = attn_gate_out ? (2 * d) : d;
+    int q_proj_dim = nh * q_stride;
     int kv_dim = nkv * d;
-    int qkv_dim = q_dim + 2 * kv_dim;
-    int half = d >> 1;
+    int qkv_dim = q_proj_dim + 2 * kv_dim;
+    int rot_d = (rotary_dim > 0 && rotary_dim <= d) ? rotary_dim : d;
+    int rot_half = rot_d >> 1;
 
-    const llm_t* q_src = qkv + (long)bt * qkv_dim + (long)h * d;
-    const llm_t* k_src = qkv + (long)bt * qkv_dim + q_dim + (long)h * d;
+    const llm_t* q_src = qkv + (long)bt * qkv_dim + (long)h * q_stride;
+    const llm_t* k_src = qkv + (long)bt * qkv_dim + q_proj_dim + (long)h * d;
     const llm_t* v_src = k_src + kv_dim;
-    const llm_t* bq = b_qkv ? (b_qkv + (long)h * d) : nullptr;
-    const llm_t* bk = b_qkv ? (b_qkv + q_dim + (long)h * d) : nullptr;
-    const llm_t* bv = b_qkv ? (b_qkv + q_dim + kv_dim + (long)h * d) : nullptr;
+    const llm_t* bq = b_qkv ? (b_qkv + (long)h * q_stride) : nullptr;
+    const llm_t* bk = b_qkv ? (b_qkv + q_proj_dim + (long)h * d) : nullptr;
+    const llm_t* bv = b_qkv ? (b_qkv + q_proj_dim + kv_dim + (long)h * d) : nullptr;
 
     llm_t* q_dst = Q + (((long)b * nh + h) * T + t) * d;
     llm_t* k_dst = K + (((long)b * nkv + h) * T + t) * d;
     llm_t* v_dst = V + (((long)b * nkv + h) * T + t) * d;
+
+    if (attn_gate_out != nullptr) {
+        const llm_t* g_src = q_src + d;
+        const llm_t* bg = bq ? (bq + d) : nullptr;
+        llm_t* g_dst = attn_gate_out + (long)bt * q_dim + (long)h * d;
+        for (int i = lane; i < d; i += 32) {
+            g_dst[i] = bg ? llm_from_f32(llm_to_f32(g_src[i]) + llm_to_f32(bg[i])) : g_src[i];
+        }
+    }
 
     float rq = 1.0f, rk = 1.0f;
     if (q_norm_w != nullptr) {
@@ -454,39 +485,48 @@ __global__ void llm_qkv_prep_fwd_kernel(
     int pos_i = pos_ids ? pos_ids[bt] : (pos_offset + t);
     float pos = (float)(pos_i > 0 ? pos_i : 0);
 
-    for (int p = lane; p < half; p += 32) {
+    auto apply_qknorm = [&](float x, float r, const llm_t* nw, int idx) -> float {
+        if (!nw) return x;
+        if (norm_add_one) return llm_to_f32(llm_from_f32((x * r) * (1.0f + llm_to_f32(nw[idx]))));
+        return llm_to_f32(llm_from_f32(x * r)) * llm_to_f32(nw[idx]);
+    };
+
+    // Rotary slice [0 .. rot_d - 1]
+    for (int p = lane; p < rot_half; p += 32) {
         float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
-        float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
-        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
-        if (q_norm_w != nullptr) {
-            q0 = llm_to_f32(llm_from_f32(q0 * rq)) * llm_to_f32(q_norm_w[p]);
-            q1 = llm_to_f32(llm_from_f32(q1 * rq)) * llm_to_f32(q_norm_w[p + half]);
-        }
-        q_dst[p]        = llm_from_f32(q0 * cs - q1 * sn);
-        q_dst[p + half] = llm_from_f32(q1 * cs + q0 * sn);
+        float q0 = apply_qknorm(llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f), rq, q_norm_w, p);
+        float q1 = apply_qknorm(llm_to_f32(q_src[p + rot_half]) + (bq ? llm_to_f32(bq[p + rot_half]) : 0.0f), rq, q_norm_w, p + rot_half);
+        q_dst[p]            = llm_from_f32(q0 * cs - q1 * sn);
+        q_dst[p + rot_half] = llm_from_f32(q1 * cs + q0 * sn);
 
         if (do_kv) {
-            float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
-            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
-            if (k_norm_w != nullptr) {
-                k0 = llm_to_f32(llm_from_f32(k0 * rk)) * llm_to_f32(k_norm_w[p]);
-                k1 = llm_to_f32(llm_from_f32(k1 * rk)) * llm_to_f32(k_norm_w[p + half]);
-            }
-            k_dst[p]        = llm_from_f32(k0 * cs - k1 * sn);
-            k_dst[p + half] = llm_from_f32(k1 * cs + k0 * sn);
-
-            float v0 = llm_to_f32(v_src[p]) + (bv ? llm_to_f32(bv[p]) : 0.0f);
-            float v1 = llm_to_f32(v_src[p + half]) + (bv ? llm_to_f32(bv[p + half]) : 0.0f);
-            v_dst[p]        = llm_from_f32(v0);
-            v_dst[p + half] = llm_from_f32(v1);
+            float k0 = apply_qknorm(llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f), rk, k_norm_w, p);
+            float k1 = apply_qknorm(llm_to_f32(k_src[p + rot_half]) + (bk ? llm_to_f32(bk[p + rot_half]) : 0.0f), rk, k_norm_w, p + rot_half);
+            k_dst[p]            = llm_from_f32(k0 * cs - k1 * sn);
+            k_dst[p + rot_half] = llm_from_f32(k1 * cs + k0 * sn);
+        }
+    }
+    // Pass-through slice [rot_d .. d - 1] (only active when partial RoPE rot_d < d!)
+    for (int i = rot_d + lane; i < d; i += 32) {
+        float qv = apply_qknorm(llm_to_f32(q_src[i]) + (bq ? llm_to_f32(bq[i]) : 0.0f), rq, q_norm_w, i);
+        q_dst[i] = llm_from_f32(qv);
+        if (do_kv) {
+            float kv = apply_qknorm(llm_to_f32(k_src[i]) + (bk ? llm_to_f32(bk[i]) : 0.0f), rk, k_norm_w, i);
+            k_dst[i] = llm_from_f32(kv);
+        }
+    }
+    if (do_kv) {
+        for (int i = lane; i < d; i += 32) {
+            float vv = llm_to_f32(v_src[i]) + (bv ? llm_to_f32(bv[i]) : 0.0f);
+            v_dst[i] = llm_from_f32(vv);
         }
     }
 }
 
-// Backward: split-half RoPE bwd + optional QK-Norm bwd (dx + atomic d_q_norm/d_k_norm) + repack to d_qkv.
+// Backward: split-half (partial) RoPE bwd + optional QK-Norm bwd (regular or 1+w) + optional d_attn_gate repack!
 __global__ void llm_qkv_prep_bwd_kernel(
         llm_t* __restrict__ d_qkv,
         float* __restrict__ d_q_norm_f32, float* __restrict__ d_k_norm_f32,
@@ -495,7 +535,8 @@ __global__ void llm_qkv_prep_bwd_kernel(
         const llm_t* __restrict__ q_norm_w, const llm_t* __restrict__ k_norm_w,
         const float* __restrict__ inv_rms_q, const float* __restrict__ inv_rms_k,
         const float* __restrict__ rope_inv_freq, const int* __restrict__ pos_ids,
-        int B, int T, int nh, int nkv, int d, int pos_offset) {
+        int B, int T, int nh, int nkv, int d, int pos_offset,
+        const llm_t* __restrict__ d_attn_gate = nullptr, int rotary_dim = 0, int norm_add_one = 0) {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int total_heads = B * nh * T;
@@ -509,84 +550,111 @@ __global__ void llm_qkv_prep_bwd_kernel(
     bool do_kv = (h < nkv);
 
     int q_dim = nh * d;
+    int q_stride = d_attn_gate ? (2 * d) : d;
+    int q_proj_dim = nh * q_stride;
     int kv_dim = nkv * d;
-    int qkv_dim = q_dim + 2 * kv_dim;
-    int half = d >> 1;
+    int qkv_dim = q_proj_dim + 2 * kv_dim;
+    int rot_d = (rotary_dim > 0 && rotary_dim <= d) ? rotary_dim : d;
+    int rot_half = rot_d >> 1;
+    float g_off = norm_add_one ? 1.0f : 0.0f;
 
     const llm_t* dq_src = dQ + (((long)b * nh + h) * T + t) * d;
     const llm_t* dk_src = dK + (((long)b * nkv + h) * T + t) * d;
     const llm_t* dv_src = dV + (((long)b * nkv + h) * T + t) * d;
 
-    const llm_t* q_src = qkv + (long)bt * qkv_dim + (long)h * d;
-    const llm_t* k_src = qkv + (long)bt * qkv_dim + q_dim + (long)h * d;
-    const llm_t* bq = b_qkv ? (b_qkv + (long)h * d) : nullptr;
-    const llm_t* bk = b_qkv ? (b_qkv + q_dim + (long)h * d) : nullptr;
+    const llm_t* q_src = qkv + (long)bt * qkv_dim + (long)h * q_stride;
+    const llm_t* k_src = qkv + (long)bt * qkv_dim + q_proj_dim + (long)h * d;
+    const llm_t* bq = b_qkv ? (b_qkv + (long)h * q_stride) : nullptr;
+    const llm_t* bk = b_qkv ? (b_qkv + q_proj_dim + (long)h * d) : nullptr;
 
-    llm_t* dq_dst = d_qkv + (long)bt * qkv_dim + (long)h * d;
-    llm_t* dk_dst = d_qkv + (long)bt * qkv_dim + q_dim + (long)h * d;
+    llm_t* dq_dst = d_qkv + (long)bt * qkv_dim + (long)h * q_stride;
+    llm_t* dk_dst = d_qkv + (long)bt * qkv_dim + q_proj_dim + (long)h * d;
     llm_t* dv_dst = dk_dst + kv_dim;
+
+    if (d_attn_gate != nullptr) {
+        const llm_t* dg_src = d_attn_gate + (long)bt * q_dim + (long)h * d;
+        llm_t* dg_dst = dq_dst + d;
+        for (int i = lane; i < d; i += 32) dg_dst[i] = dg_src[i];
+    }
 
     int pos_i = pos_ids ? pos_ids[bt] : (pos_offset + t);
     float pos = (float)(pos_i > 0 ? pos_i : 0);
 
     if (q_norm_w == nullptr) {
-        // Fast path: no QK-Norm (Llama-3, Qwen2.5, SmolLM2)
-        for (int p = lane; p < half; p += 32) {
+        for (int p = lane; p < rot_half; p += 32) {
             float ang = pos * rope_inv_freq[p];
             float sn, cs;
             __sincosf(ang, &sn, &cs);
 
             float dq0 = llm_to_f32(dq_src[p]);
-            float dq1 = llm_to_f32(dq_src[p + half]);
-            dq_dst[p]        = llm_from_f32(dq0 * cs + dq1 * sn);
-            dq_dst[p + half] = llm_from_f32(-dq0 * sn + dq1 * cs);
+            float dq1 = llm_to_f32(dq_src[p + rot_half]);
+            dq_dst[p]            = llm_from_f32(dq0 * cs + dq1 * sn);
+            dq_dst[p + rot_half] = llm_from_f32(-dq0 * sn + dq1 * cs);
 
             if (do_kv) {
                 float dk0 = llm_to_f32(dk_src[p]);
-                float dk1 = llm_to_f32(dk_src[p + half]);
-                dk_dst[p]        = llm_from_f32(dk0 * cs + dk1 * sn);
-                dk_dst[p + half] = llm_from_f32(-dk0 * sn + dk1 * cs);
-
-                dv_dst[p]        = dv_src[p];
-                dv_dst[p + half] = dv_src[p + half];
+                float dk1 = llm_to_f32(dk_src[p + rot_half]);
+                dk_dst[p]            = llm_from_f32(dk0 * cs + dk1 * sn);
+                dk_dst[p + rot_half] = llm_from_f32(-dk0 * sn + dk1 * cs);
             }
+        }
+        for (int i = rot_d + lane; i < d; i += 32) {
+            dq_dst[i] = dq_src[i];
+            if (do_kv) dk_dst[i] = dk_src[i];
+        }
+        if (do_kv) {
+            for (int i = lane; i < d; i += 32) dv_dst[i] = dv_src[i];
         }
         return;
     }
 
-    // QK-Norm path (Qwen3): RoPE bwd -> RMSNorm bwd
+    // QK-Norm path (Qwen3 / Qwen3.5): Partial RoPE bwd -> RMSNorm bwd
     float rq = inv_rms_q[((long)b * nh + h) * T + t];
     float rk = do_kv ? inv_rms_k[((long)b * nkv + h) * T + t] : 0.0f;
 
     float dot_q = 0.0f, dot_k = 0.0f;
-    for (int p = lane; p < half; p += 32) {
+    for (int p = lane; p < rot_half; p += 32) {
         float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
         float dq0 = llm_to_f32(dq_src[p]);
-        float dq1 = llm_to_f32(dq_src[p + half]);
+        float dq1 = llm_to_f32(dq_src[p + rot_half]);
         float gq0 = dq0 * cs + dq1 * sn;
         float gq1 = -dq0 * sn + dq1 * cs;
         float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
-        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
-        dot_q += (gq0 * llm_to_f32(q_norm_w[p])) * q0 + (gq1 * llm_to_f32(q_norm_w[p + half])) * q1;
+        float q1 = llm_to_f32(q_src[p + rot_half]) + (bq ? llm_to_f32(bq[p + rot_half]) : 0.0f);
+        dot_q += (gq0 * (llm_to_f32(q_norm_w[p]) + g_off)) * q0
+               + (gq1 * (llm_to_f32(q_norm_w[p + rot_half]) + g_off)) * q1;
         if (d_q_norm_f32) {
             atomicAdd(&d_q_norm_f32[p], gq0 * q0 * rq);
-            atomicAdd(&d_q_norm_f32[p + half], gq1 * q1 * rq);
+            atomicAdd(&d_q_norm_f32[p + rot_half], gq1 * q1 * rq);
         }
         if (do_kv) {
             float dk0 = llm_to_f32(dk_src[p]);
-            float dk1 = llm_to_f32(dk_src[p + half]);
+            float dk1 = llm_to_f32(dk_src[p + rot_half]);
             float gk0 = dk0 * cs + dk1 * sn;
             float gk1 = -dk0 * sn + dk1 * cs;
             float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
-            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
-            dot_k += (gk0 * llm_to_f32(k_norm_w[p])) * k0 + (gk1 * llm_to_f32(k_norm_w[p + half])) * k1;
+            float k1 = llm_to_f32(k_src[p + rot_half]) + (bk ? llm_to_f32(bk[p + rot_half]) : 0.0f);
+            dot_k += (gk0 * (llm_to_f32(k_norm_w[p]) + g_off)) * k0
+                   + (gk1 * (llm_to_f32(k_norm_w[p + rot_half]) + g_off)) * k1;
             if (d_k_norm_f32) {
                 atomicAdd(&d_k_norm_f32[p], gk0 * k0 * rk);
-                atomicAdd(&d_k_norm_f32[p + half], gk1 * k1 * rk);
+                atomicAdd(&d_k_norm_f32[p + rot_half], gk1 * k1 * rk);
             }
+        }
+    }
+    for (int i = rot_d + lane; i < d; i += 32) {
+        float gqi = llm_to_f32(dq_src[i]);
+        float qi = llm_to_f32(q_src[i]) + (bq ? llm_to_f32(bq[i]) : 0.0f);
+        dot_q += (gqi * (llm_to_f32(q_norm_w[i]) + g_off)) * qi;
+        if (d_q_norm_f32) atomicAdd(&d_q_norm_f32[i], gqi * qi * rq);
+        if (do_kv) {
+            float gki = llm_to_f32(dk_src[i]);
+            float ki = llm_to_f32(k_src[i]) + (bk ? llm_to_f32(bk[i]) : 0.0f);
+            dot_k += (gki * (llm_to_f32(k_norm_w[i]) + g_off)) * ki;
+            if (d_k_norm_f32) atomicAdd(&d_k_norm_f32[i], gki * ki * rk);
         }
     }
     dot_q = llm_warp_sum(dot_q);
@@ -597,33 +665,68 @@ __global__ void llm_qkv_prep_bwd_kernel(
         ck = (rk * rk / (float)d) * dot_k;
     }
 
-    for (int p = lane; p < half; p += 32) {
+    for (int p = lane; p < rot_half; p += 32) {
         float ang = pos * rope_inv_freq[p];
         float sn, cs;
         __sincosf(ang, &sn, &cs);
 
         float dq0 = llm_to_f32(dq_src[p]);
-        float dq1 = llm_to_f32(dq_src[p + half]);
-        float gq0 = (dq0 * cs + dq1 * sn) * llm_to_f32(q_norm_w[p]);
-        float gq1 = (-dq0 * sn + dq1 * cs) * llm_to_f32(q_norm_w[p + half]);
+        float dq1 = llm_to_f32(dq_src[p + rot_half]);
+        float gq0 = (dq0 * cs + dq1 * sn) * (llm_to_f32(q_norm_w[p]) + g_off);
+        float gq1 = (-dq0 * sn + dq1 * cs) * (llm_to_f32(q_norm_w[p + rot_half]) + g_off);
         float q0 = llm_to_f32(q_src[p]) + (bq ? llm_to_f32(bq[p]) : 0.0f);
-        float q1 = llm_to_f32(q_src[p + half]) + (bq ? llm_to_f32(bq[p + half]) : 0.0f);
-        dq_dst[p]        = llm_from_f32(rq * (gq0 - cq * q0));
-        dq_dst[p + half] = llm_from_f32(rq * (gq1 - cq * q1));
+        float q1 = llm_to_f32(q_src[p + rot_half]) + (bq ? llm_to_f32(bq[p + rot_half]) : 0.0f);
+        dq_dst[p]            = llm_from_f32(rq * (gq0 - cq * q0));
+        dq_dst[p + rot_half] = llm_from_f32(rq * (gq1 - cq * q1));
 
         if (do_kv) {
             float dk0 = llm_to_f32(dk_src[p]);
-            float dk1 = llm_to_f32(dk_src[p + half]);
-            float gk0 = (dk0 * cs + dk1 * sn) * llm_to_f32(k_norm_w[p]);
-            float gk1 = (-dk0 * sn + dk1 * cs) * llm_to_f32(k_norm_w[p + half]);
+            float dk1 = llm_to_f32(dk_src[p + rot_half]);
+            float gk0 = (dk0 * cs + dk1 * sn) * (llm_to_f32(k_norm_w[p]) + g_off);
+            float gk1 = (-dk0 * sn + dk1 * cs) * (llm_to_f32(k_norm_w[p + rot_half]) + g_off);
             float k0 = llm_to_f32(k_src[p]) + (bk ? llm_to_f32(bk[p]) : 0.0f);
-            float k1 = llm_to_f32(k_src[p + half]) + (bk ? llm_to_f32(bk[p + half]) : 0.0f);
-            dk_dst[p]        = llm_from_f32(rk * (gk0 - ck * k0));
-            dk_dst[p + half] = llm_from_f32(rk * (gk1 - ck * k1));
-
-            dv_dst[p]        = dv_src[p];
-            dv_dst[p + half] = dv_src[p + half];
+            float k1 = llm_to_f32(k_src[p + rot_half]) + (bk ? llm_to_f32(bk[p + rot_half]) : 0.0f);
+            dk_dst[p]            = llm_from_f32(rk * (gk0 - ck * k0));
+            dk_dst[p + rot_half] = llm_from_f32(rk * (gk1 - ck * k1));
         }
+    }
+    for (int i = rot_d + lane; i < d; i += 32) {
+        float gqi = llm_to_f32(dq_src[i]) * (llm_to_f32(q_norm_w[i]) + g_off);
+        float qi = llm_to_f32(q_src[i]) + (bq ? llm_to_f32(bq[i]) : 0.0f);
+        dq_dst[i] = llm_from_f32(rq * (gqi - cq * qi));
+        if (do_kv) {
+            float gki = llm_to_f32(dk_src[i]) * (llm_to_f32(k_norm_w[i]) + g_off);
+            float ki = llm_to_f32(k_src[i]) + (bk ? llm_to_f32(bk[i]) : 0.0f);
+            dk_dst[i] = llm_from_f32(rk * (gki - ck * ki));
+        }
+    }
+    if (do_kv) {
+        for (int i = lane; i < d; i += 32) dv_dst[i] = dv_src[i];
+    }
+}
+
+// Qwen3.5 Full-Attention Sigmoid Output Gate: out = o_flat * sigmoid(gate)
+__global__ void llm_attn_gate_fwd_kernel(llm_t* __restrict__ out,
+        const llm_t* __restrict__ o_flat, const llm_t* __restrict__ gate, long n) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = llm_to_f32(gate[i]);
+        float s = 1.0f / (1.0f + expf(-g));
+        out[i] = llm_from_f32(llm_to_f32(o_flat[i]) * s);
+    }
+}
+
+__global__ void llm_attn_gate_bwd_kernel(llm_t* __restrict__ d_o_flat, llm_t* __restrict__ d_gate,
+        const llm_t* __restrict__ d_out, const llm_t* __restrict__ o_flat,
+        const llm_t* __restrict__ gate, long n) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float dy = llm_to_f32(d_out[i]);
+        float o = llm_to_f32(o_flat[i]);
+        float g = llm_to_f32(gate[i]);
+        float s = 1.0f / (1.0f + expf(-g));
+        d_o_flat[i] = llm_from_f32(dy * s);
+        d_gate[i]   = llm_from_f32(dy * o * s * (1.0f - s));
     }
 }
 
@@ -1451,9 +1554,13 @@ static inline void launch_llm_flash_fwd(
         int n_qgroups = (n_tiles + 3) >> 2;
         llm_flash_attn_fwd_kernel<64, 4><<<B * nh * n_qgroups, 128, 0, stream>>>(
             o_flat, lse, Q, K, V, doc_ids, B, nh, nkv, T, d, scale);
-    } else {
+    } else if (d <= 128) {
         int n_qgroups = (n_tiles + 3) >> 2;
         llm_flash_attn_fwd_kernel<128, 4><<<B * nh * n_qgroups, 128, 0, stream>>>(
+            o_flat, lse, Q, K, V, doc_ids, B, nh, nkv, T, d, scale);
+    } else {
+        int n_qgroups = (n_tiles + 1) >> 1;
+        llm_flash_attn_fwd_kernel<256, 2><<<B * nh * n_qgroups, 64, 0, stream>>>(
             o_flat, lse, Q, K, V, doc_ids, B, nh, nkv, T, d, scale);
     }
 }
@@ -1474,12 +1581,18 @@ static inline void launch_llm_flash_bwd(
             dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
         llm_flash_attn_bwd_dq_kernel<64, 4><<<B * nh * n_groups, 128, 0, stream>>>(
             dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
-    } else {
+    } else if (d <= 128) {
         // WARPS=2 for D_PAD=128 keeps smem=26KB (fits default 48KB smem, 0 spills!)
         int n_groups = (n_tiles + 1) >> 1;
         llm_flash_attn_bwd_dkv_kernel<128, 2><<<B * nkv * n_groups, 64, 0, stream>>>(
             dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
         llm_flash_attn_bwd_dq_kernel<128, 2><<<B * nh * n_groups, 64, 0, stream>>>(
+            dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
+    } else {
+        // WARPS=1 for D_PAD=256 keeps smem=33.8KB (fits default 48KB smem, 0 spills!)
+        llm_flash_attn_bwd_dkv_kernel<256, 1><<<B * nkv * n_tiles, 32, 0, stream>>>(
+            dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
+        llm_flash_attn_bwd_dq_kernel<256, 1><<<B * nh * n_tiles, 32, 0, stream>>>(
             dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
     }
 }

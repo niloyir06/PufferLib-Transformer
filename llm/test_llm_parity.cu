@@ -108,16 +108,29 @@ int main(int argc, char** argv) {
     if (dump_full_grads) {
         int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size, d = cfg.head_dim;
+        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+        int nv = cfg.lin_num_v_heads, dv = cfg.lin_head_v_dim;
         dump_f32_gpu_to_file(of, m.d_embed_f32, (size_t)V * H);
         for (int l = 0; l < L; l++) {
             dump_f32_gpu_to_file(of, m.grads[l].norm1_f32, H);
-            dump_f32_gpu_to_file(of, m.grads[l].w_qkv, (size_t)qkv_dim * H);
-            if (cfg.has_qkv_bias) dump_f32_gpu_to_file(of, m.grads[l].b_qkv_f32, qkv_dim);
-            if (cfg.has_qk_norm) {
-                dump_f32_gpu_to_file(of, m.grads[l].q_norm_f32, d);
-                dump_f32_gpu_to_file(of, m.grads[l].k_norm_f32, d);
+            if (cfg.is_linear_layer(l)) {
+                dump_f32_gpu_to_file(of, m.grads[l].w_in_qkv, (size_t)conv_dim * H);
+                dump_f32_gpu_to_file(of, m.grads[l].w_in_z, (size_t)val_dim * H);
+                dump_f32_gpu_to_file(of, m.grads[l].w_in_ba, (size_t)(2 * nv) * H);
+                dump_f32_gpu_to_file(of, m.grads[l].w_conv1d_f32, (size_t)conv_dim * 4);
+                dump_f32_gpu_to_file(of, m.grads[l].gdn_A_log_f32, (size_t)nv);
+                dump_f32_gpu_to_file(of, m.grads[l].gdn_dt_bias_f32, (size_t)nv);
+                dump_f32_gpu_to_file(of, m.grads[l].gdn_norm_f32, (size_t)dv);
+                dump_f32_gpu_to_file(of, m.grads[l].w_out_proj, (size_t)H * val_dim);
+            } else {
+                dump_f32_gpu_to_file(of, m.grads[l].w_qkv, (size_t)qkv_dim * H);
+                if (cfg.has_qkv_bias) dump_f32_gpu_to_file(of, m.grads[l].b_qkv_f32, qkv_dim);
+                if (cfg.has_qk_norm) {
+                    dump_f32_gpu_to_file(of, m.grads[l].q_norm_f32, d);
+                    dump_f32_gpu_to_file(of, m.grads[l].k_norm_f32, d);
+                }
+                dump_f32_gpu_to_file(of, m.grads[l].w_o, (size_t)H * q_dim);
             }
-            dump_f32_gpu_to_file(of, m.grads[l].w_o, (size_t)H * q_dim);
             dump_f32_gpu_to_file(of, m.grads[l].norm2_f32, H);
             dump_f32_gpu_to_file(of, m.grads[l].w_gate_up, (size_t)2 * F * H);
             dump_f32_gpu_to_file(of, m.grads[l].w_down, (size_t)H * F);
