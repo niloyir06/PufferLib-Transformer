@@ -546,7 +546,7 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
     bool use_kl = (gc.kl_coef > 0.0f);
     size_t gen_kv_est = (size_t)B_ro * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_full * cfg.head_dim * sizeof(llm_t)
-        + (cfg.has_linear_layers() ? ((size_t)B_ro * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(float) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
+        + (cfg.has_linear_layers() ? ((size_t)B_ro * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
         + (size_t)B_ro * cfg.vocab_size * sizeof(llm_t)
         + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull);
     m.init_train(B_tr, T_full, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),

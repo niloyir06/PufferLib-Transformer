@@ -17,7 +17,7 @@
 static constexpr float LLM_FP8_E4M3_MAX    = 448.0f;
 static constexpr int   LLM_FP8_BLK_SIZE    = 128; // 1 FP32 scale per 128 weights along In
 static constexpr int   LLM_FP8_FUSED_MAX_B = 8;   // Per-tensor legacy GEMV cutoff
-static constexpr int   LLM_FP8_W8A16_MAX_M = 64;  // M<=64 uses fused Block-128 W8A16; M>64 uses exact BF16!
+static constexpr int   LLM_FP8_W8A16_MAX_M = 128; // M<=128 uses fused Block-128 W8A16; M>128 uses exact BF16!
 
 struct LLMFP8Scale {
     float amax;

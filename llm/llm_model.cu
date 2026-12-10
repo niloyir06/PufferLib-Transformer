@@ -22,9 +22,10 @@ struct LLMLayerWeights {
     llm_t* k_norm;      // (d,)          optional (Qwen3/3.5)
     llm_t* w_o;         // (H, q_dim)    (nullptr in QLoRA NF4 mode)
     // Linear-attention Gated DeltaNet weights (populated when cfg.is_linear_layer(l))
-    llm_t* w_in_qkv;    // (conv_dim, H) (nullptr in QLoRA NF4 mode)
-    llm_t* w_in_z;      // (val_dim, H)  (nullptr in QLoRA NF4 mode)
-    llm_t* w_in_ba;     // (2*nv, H)     always BF16/FP32 (never NF4/FP8 quantized)
+    llm_t* w_in_all;    // (in_all_dim, H) contiguous [w_in_qkv; w_in_z; w_in_ba] (nullptr in QLoRA)
+    llm_t* w_in_qkv;    // (conv_dim, H) aliases w_in_all+0
+    llm_t* w_in_z;      // (val_dim, H)  aliases w_in_all+conv_dim*H
+    llm_t* w_in_ba;     // (2*nv, H)     aliases w_in_all+(conv_dim+val_dim)*H (own alloc in QLoRA)
     llm_t* w_conv1d;    // (conv_dim, 4) causal depthwise conv1d
     float* gdn_A_log;   // (nv,)         always FP32
     float* gdn_dt_bias; // (nv,)         always FP32
@@ -43,7 +44,7 @@ struct LLMLayerWeights {
     LLMNF4Weight q_gate_up;
     LLMNF4Weight q_down;
     // Pre-quantized FP8 E4M3 base weights & transposed twins (populated when is_fp8_lora == true)
-    LLMFP8Weight fp8_qkv, fp8_o, fp8_in_qkv, fp8_in_z, fp8_out_proj, fp8_gate_up, fp8_down;
+    LLMFP8Weight fp8_qkv, fp8_o, fp8_in_all, fp8_out_proj, fp8_gate_up, fp8_down;
     LLMFP8Weight fp8_qkv_T, fp8_o_T, fp8_gate_up_T, fp8_down_T;
 };
 
@@ -56,9 +57,10 @@ struct LLMLayerGrads {
     float* k_norm_f32;  // (d,)          optional
     float* w_o;         // (H, q_dim)    FP32 grad accumulation!
     // Linear-attention Gated DeltaNet grads
-    float* w_in_qkv;        // (conv_dim, H)
-    float* w_in_z;          // (val_dim, H)
-    float* w_in_ba;         // (2*nv, H)
+    float* w_in_all;        // (in_all_dim, H) contiguous [w_in_qkv; w_in_z; w_in_ba]
+    float* w_in_qkv;        // (conv_dim, H)   aliases w_in_all+0
+    float* w_in_z;          // (val_dim, H)    aliases w_in_all+conv_dim*H
+    float* w_in_ba;         // (2*nv, H)       aliases w_in_all+(conv_dim+val_dim)*H
     float* w_conv1d_f32;    // (conv_dim, 4)
     float* gdn_A_log_f32;   // (nv,)
     float* gdn_dt_bias_f32; // (nv,)
@@ -77,9 +79,10 @@ struct LLMLoRALayer {
     llm_t *Ak, *Bk;     // (r, H), (kv_dim, r)     (Ak aliases Aqkv+r*H when fused)
     llm_t *Av, *Bv;     // (r, H), (kv_dim, r)     (Av aliases Aqkv+2*r*H when fused)
     llm_t *Ao, *Bo;     // (r, q_dim), (H, r)
-    // Linear-attention Gated DeltaNet LoRA (PEFT standard large linear projections)
-    llm_t *A_in_qkv, *B_in_qkv; // (r, H), (conv_dim, r)
-    llm_t *A_in_z,   *B_in_z;   // (r, H), (val_dim, r)
+    // Linear-attention Gated DeltaNet LoRA (fused A_in_qkvz = [A_in_qkv; A_in_z]!)
+    llm_t *A_in_qkvz;           // (2*r, H) fused [A_in_qkv; A_in_z]
+    llm_t *A_in_qkv, *B_in_qkv; // (r, H), (conv_dim, r) (A_in_qkv aliases A_in_qkvz+0)
+    llm_t *A_in_z,   *B_in_z;   // (r, H), (val_dim, r)  (A_in_z   aliases A_in_qkvz+r*H)
     llm_t *A_out,    *B_out;    // (r, val_dim), (H, r)
     // Shared FFN LoRA
     llm_t *Agu;         // (2*r, H) fused if target_gate && target_up, else nullptr
@@ -94,6 +97,7 @@ struct LLMLoRAGrads {
     float *Ak, *Bk;
     float *Av, *Bv;
     float *Ao, *Bo;
+    float *A_in_qkvz;
     float *A_in_qkv, *B_in_qkv;
     float *A_in_z,   *B_in_z;
     float *A_out,    *B_out;
@@ -118,11 +122,9 @@ struct LLMLayerActs {
     llm_t* o_flat;      // (N, q_dim)    pre-gate attention output (needed by FA2 bwd)
     llm_t* attn_gate;   // (N, q_dim)    optional (Qwen3.5 gated attention)
     llm_t* o_gated;     // (N, q_dim)    optional (Qwen3.5 o_flat * sigmoid(attn_gate))
-    // Linear-attention Gated DeltaNet activations
-    llm_t* gdn_qkv_pre;  // (N, conv_dim)
+    // Linear-attention Gated DeltaNet activations (fused in_all = [qkv_pre | z | ba]!)
+    llm_t* gdn_in_all;   // (N, in_all_dim)
     llm_t* gdn_conv_out; // (N, conv_dim)
-    llm_t* gdn_z;        // (N, val_dim)
-    llm_t* gdn_ba;       // (N, 2*nv)
     llm_t* gdn_o_normed; // (N, val_dim)
     float* gdn_inv_rms;  // (N * nv,)
     // Shared FFN activations
@@ -132,7 +134,7 @@ struct LLMLayerActs {
     llm_t* ffn_pre;     // (N, 2*F)
     llm_t* ffn_act;     // (N, F)
     // Cached LoRA intermediate activations X @ A^T (eliminates 100% of LoRA backward recompute!)
-    llm_t* lora_h_qkv;  // (N, 3*r)  (for DeltaNet: [in_qkv: r | in_z: r])
+    llm_t* lora_h_qkv;  // (N, 3*r)  (for DeltaNet: fused [in_qkv | in_z]: 2*r)
     llm_t* lora_h_o;    // (N, r)    (for DeltaNet: out_proj: r)
     llm_t* lora_h_gu;   // (N, 2*r)
     llm_t* lora_h_d;    // (N, r)
@@ -208,10 +210,9 @@ struct LLMModel {
     llm_t* d_attn_gate = nullptr; // (N, q_dim) optional (Qwen3.5 gated attention)
     // Shared Gated DeltaNet scratch (allocated once when cfg.has_linear_layers())
     LLMGDNChunkScratch gdn_sc;
-    llm_t* d_gdn_qkv_pre = nullptr;  // (N, conv_dim)
+    int last_lin_layer = -1;
+    llm_t* d_gdn_in_all = nullptr;   // (N, in_all_dim) [d_qkv_pre | d_z | d_ba]
     llm_t* d_gdn_conv_out = nullptr; // (N, conv_dim)
-    llm_t* d_gdn_z = nullptr;        // (N, val_dim)
-    llm_t* d_gdn_ba = nullptr;       // (N, 2*nv)
     llm_t* d_gdn_o_normed = nullptr; // (N, val_dim)
     llm_t* logits_chunk = nullptr;// (ce_chunk, V)
     llm_t* act_h_chunk = nullptr; // (ce_chunk, H) gathered active hidden states for sparse lm_head
@@ -267,14 +268,15 @@ struct LLMModel {
         for (int l = 0; l < L; l++) {
             param_alloc.reg(&layers[l].norm1, H);
             if (cfg.is_linear_layer(l)) {
+                last_lin_layer = l;
+                int in_all_dim = cfg.lin_in_all_dim();
                 if (is_qlora) {
                     reg_nf4(layers[l].q_in_qkv, conv_dim, H);
                     reg_nf4(layers[l].q_in_z, val_dim, H);
+                    param_alloc.reg(&layers[l].w_in_ba, (size_t)(2 * nv) * H);
                 } else {
-                    param_alloc.reg(&layers[l].w_in_qkv, (size_t)conv_dim * H);
-                    param_alloc.reg(&layers[l].w_in_z, (size_t)val_dim * H);
+                    param_alloc.reg(&layers[l].w_in_all, (size_t)in_all_dim * H);
                 }
-                param_alloc.reg(&layers[l].w_in_ba, (size_t)(2 * nv) * H);
                 param_alloc.reg(&layers[l].w_conv1d, (size_t)conv_dim * 4);
                 param_alloc.reg(&layers[l].gdn_A_log, (size_t)nv);
                 param_alloc.reg(&layers[l].gdn_dt_bias, (size_t)nv);
@@ -335,6 +337,15 @@ struct LLMModel {
             }
         }
         param_alloc.allocate(true);
+        if (!is_qlora && cfg.has_linear_layers()) {
+            for (int l = 0; l < L; l++) {
+                if (cfg.is_linear_layer(l)) {
+                    layers[l].w_in_qkv = layers[l].w_in_all;
+                    layers[l].w_in_z   = layers[l].w_in_all + (size_t)conv_dim * H;
+                    layers[l].w_in_ba  = layers[l].w_in_all + (size_t)(conv_dim + val_dim) * H;
+                }
+            }
+        }
         if (cfg.tie_word_embeddings) {
             lm_head = embed;
         }
@@ -411,7 +422,7 @@ struct LLMModel {
         if (is_qlora || is_fp8_lora) return;
         int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim();
-        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+        int in_all_dim = cfg.lin_in_all_dim(), val_dim = cfg.lin_val_dim();
         fp8_ctx.hw_fp8 = (be->sm >= 89) && LLM_USE_BF16;
 
         auto reg_blk = [&](LLMFP8Weight& fW, int rows, int cols) {
@@ -423,9 +434,8 @@ struct LLMModel {
         };
         for (int l = 0; l < L; l++) {
             if (cfg.is_linear_layer(l)) {
-                reg_blk(layers[l].fp8_in_qkv,   conv_dim, H);
-                reg_blk(layers[l].fp8_in_z,     val_dim,  H);
-                reg_blk(layers[l].fp8_out_proj, H,        val_dim);
+                reg_blk(layers[l].fp8_in_all,   in_all_dim, H);
+                reg_blk(layers[l].fp8_out_proj, H,          val_dim);
             } else {
                 reg_blk(layers[l].fp8_qkv, qkv_dim, H);
                 reg_blk(layers[l].fp8_o,   H,       q_dim);
@@ -437,9 +447,8 @@ struct LLMModel {
             fp8_w_alloc.allocate(true);
             for (int l = 0; l < L; l++) {
                 if (cfg.is_linear_layer(l)) {
-                    if (layers[l].fp8_in_qkv.data)   LLMFP8Context::quantize_weight_blk128(layers[l].fp8_in_qkv,   layers[l].w_in_qkv,   conv_dim, H,       0);
-                    if (layers[l].fp8_in_z.data)     LLMFP8Context::quantize_weight_blk128(layers[l].fp8_in_z,     layers[l].w_in_z,     val_dim,  H,       0);
-                    if (layers[l].fp8_out_proj.data) LLMFP8Context::quantize_weight_blk128(layers[l].fp8_out_proj, layers[l].w_out_proj, H,        val_dim, 0);
+                    if (layers[l].fp8_in_all.data)   LLMFP8Context::quantize_weight_blk128(layers[l].fp8_in_all,   layers[l].w_in_all,   in_all_dim, H,       0);
+                    if (layers[l].fp8_out_proj.data) LLMFP8Context::quantize_weight_blk128(layers[l].fp8_out_proj, layers[l].w_out_proj, H,          val_dim, 0);
                 } else {
                     if (layers[l].fp8_qkv.data)     LLMFP8Context::quantize_weight_blk128(layers[l].fp8_qkv,     layers[l].w_qkv,     qkv_dim, H,     0);
                     if (layers[l].fp8_o.data)       LLMFP8Context::quantize_weight_blk128(layers[l].fp8_o,       layers[l].w_o,       H,       q_dim, 0);
@@ -458,6 +467,16 @@ struct LLMModel {
         for (int i = 0; i < param_alloc.count; i++) {
             *(param_alloc.entries[i].ptr_slot) = (void*)p;
             p += param_alloc.entries[i].bytes;
+        }
+        if (!is_qlora && cfg.has_linear_layers()) {
+            int H = cfg.hidden_size, conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+            for (int l = 0; l < cfg.num_layers; l++) {
+                if (cfg.is_linear_layer(l)) {
+                    layers[l].w_in_qkv = layers[l].w_in_all;
+                    layers[l].w_in_z   = layers[l].w_in_all + (size_t)conv_dim * H;
+                    layers[l].w_in_ba  = layers[l].w_in_all + (size_t)(conv_dim + val_dim) * H;
+                }
+            }
         }
         if (cfg.tie_word_embeddings) {
             lm_head = embed;
@@ -502,9 +521,15 @@ struct LLMModel {
                 lora_grad_alloc.reg(dB, (size_t)Out * r);
             };
             if (cfg.is_linear_layer(l)) {
-                reg_pair(target_lin_in, &lora[l].A_in_qkv, &lora[l].B_in_qkv, &lora_grads[l].A_in_qkv, &lora_grads[l].B_in_qkv, conv_dim, H);
-                reg_pair(target_lin_in, &lora[l].A_in_z,   &lora[l].B_in_z,   &lora_grads[l].A_in_z,   &lora_grads[l].B_in_z,   val_dim,  H);
-                reg_pair(lc.target_o,   &lora[l].A_out,    &lora[l].B_out,    &lora_grads[l].A_out,    &lora_grads[l].B_out,    H,        val_dim);
+                if (target_lin_in) {
+                    lora_param_alloc.reg(&lora[l].A_in_qkvz, (size_t)2 * r * H);
+                    lora_grad_alloc.reg(&lora_grads[l].A_in_qkvz, (size_t)2 * r * H);
+                    lora_param_alloc.reg(&lora[l].B_in_qkv, (size_t)conv_dim * r);
+                    lora_param_alloc.reg(&lora[l].B_in_z,   (size_t)val_dim * r);
+                    lora_grad_alloc.reg(&lora_grads[l].B_in_qkv, (size_t)conv_dim * r);
+                    lora_grad_alloc.reg(&lora_grads[l].B_in_z,   (size_t)val_dim * r);
+                }
+                reg_pair(lc.target_o, &lora[l].A_out, &lora[l].B_out, &lora_grads[l].A_out, &lora_grads[l].B_out, H, val_dim);
             } else {
                 if (fused_qkv) {
                     lora_param_alloc.reg(&lora[l].Aqkv, (size_t)3 * r * H);
@@ -539,6 +564,12 @@ struct LLMModel {
         lora_grad_alloc.allocate(true);
 
         for (int l = 0; l < L; l++) {
+            if (cfg.is_linear_layer(l) && lora[l].A_in_qkvz) {
+                lora[l].A_in_qkv = lora[l].A_in_qkvz;
+                lora[l].A_in_z   = lora[l].A_in_qkvz + (size_t)r * H;
+                lora_grads[l].A_in_qkv = lora_grads[l].A_in_qkvz;
+                lora_grads[l].A_in_z   = lora_grads[l].A_in_qkvz + (size_t)r * H;
+            }
             if (!cfg.is_linear_layer(l) && fused_qkv) {
                 lora[l].Aq = lora[l].Aqkv;
                 lora[l].Ak = lora[l].Aqkv + (size_t)r * H;
@@ -581,18 +612,18 @@ struct LLMModel {
         int L = cfg.num_layers, H = cfg.hidden_size, V = cfg.vocab_size;
         int nh = cfg.num_heads, nkv = cfg.num_kv_heads, d = cfg.head_dim;
         int q_dim = cfg.q_dim(), qkv_dim = cfg.qkv_dim(), F = cfg.intermediate_size;
-        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim(), in_all_dim = cfg.lin_in_all_dim();
         int nv = cfg.lin_num_v_heads, dk = cfg.lin_head_k_dim, dv = cfg.lin_head_v_dim;
         size_t N = (size_t)B * T;
         if (enable_fp8 && !is_qlora) {
             if (lora_cfg.enabled()) {
-                // Block-128 W8A16 FP8 for decode/rollouts (M<=64) + exact BF16 for training (M>64)!
+                // Block-128 W8A16 FP8 for decode/rollouts (M<=128) + exact BF16 for training (M>128)!
                 init_fp8_weights(false);
             } else {
                 size_t N_pad = ((N + 15) / 16) * 16;
                 size_t max_dim = (size_t)(2 * F > qkv_dim ? 2 * F : qkv_dim);
                 if (cfg.has_linear_layers()) {
-                    if ((size_t)conv_dim > max_dim) max_dim = (size_t)conv_dim;
+                    if ((size_t)in_all_dim > max_dim) max_dim = (size_t)in_all_dim;
                     if ((size_t)val_dim > max_dim) max_dim = (size_t)val_dim;
                 }
                 size_t max_act = (N_pad > 4096 ? N_pad : (size_t)4096) * max_dim;
@@ -601,8 +632,7 @@ struct LLMModel {
                 if ((size_t)H * q_dim > max_w) max_w = (size_t)H * q_dim;
                 if ((size_t)H * F > max_w) max_w = (size_t)H * F;
                 if (cfg.has_linear_layers()) {
-                    if ((size_t)conv_dim * H > max_w) max_w = (size_t)conv_dim * H;
-                    if ((size_t)val_dim * H > max_w) max_w = (size_t)val_dim * H;
+                    if ((size_t)in_all_dim * H > max_w) max_w = (size_t)in_all_dim * H;
                     if ((size_t)H * val_dim > max_w) max_w = (size_t)H * val_dim;
                 }
                 fp8_ctx.init(be, max_act, max_w);
@@ -619,9 +649,7 @@ struct LLMModel {
             for (int l = 0; l < L; l++) {
                 grad_alloc.reg(&grads[l].norm1_f32, H);
                 if (cfg.is_linear_layer(l)) {
-                    grad_alloc.reg(&grads[l].w_in_qkv, (size_t)conv_dim * H);
-                    grad_alloc.reg(&grads[l].w_in_z, (size_t)val_dim * H);
-                    grad_alloc.reg(&grads[l].w_in_ba, (size_t)(2 * nv) * H);
+                    grad_alloc.reg(&grads[l].w_in_all, (size_t)in_all_dim * H);
                     grad_alloc.reg(&grads[l].w_conv1d_f32, (size_t)conv_dim * 4);
                     grad_alloc.reg(&grads[l].gdn_A_log_f32, (size_t)nv);
                     grad_alloc.reg(&grads[l].gdn_dt_bias_f32, (size_t)nv);
@@ -642,6 +670,13 @@ struct LLMModel {
             }
             grad_alloc.reg(&d_final_norm_f32, H);
             grad_alloc.allocate(true);
+            for (int l = 0; l < L; l++) {
+                if (cfg.is_linear_layer(l)) {
+                    grads[l].w_in_qkv = grads[l].w_in_all;
+                    grads[l].w_in_z   = grads[l].w_in_all + (size_t)conv_dim * H;
+                    grads[l].w_in_ba  = grads[l].w_in_all + (size_t)(conv_dim + val_dim) * H;
+                }
+            }
             if (cfg.tie_word_embeddings) {
                 d_lm_head = d_embed_f32;
             }
@@ -670,9 +705,9 @@ struct LLMModel {
             a256(N * q_dim * sizeof(llm_t)) +
             (cfg.has_attn_gate ? (a256(N * q_dim * sizeof(llm_t)) * 2) : 0);
         size_t lin_act = common_act + (cfg.has_linear_layers() ? (
-            a256(N * conv_dim * sizeof(llm_t)) * 2 +
-            a256(N * val_dim * sizeof(llm_t)) * 2 +
-            a256(N * (size_t)(2 * nv) * sizeof(llm_t)) +
+            a256(N * in_all_dim * sizeof(llm_t)) +
+            a256(N * conv_dim * sizeof(llm_t)) +
+            a256(N * val_dim * sizeof(llm_t)) +
             a256(N * (size_t)nv * sizeof(float))) : 0);
         size_t bytes_per_layer_act = cfg.has_linear_layers()
             ? ((size_t)cfg.num_full_layers() * full_act + (size_t)cfg.num_linear_layers() * lin_act) / (size_t)L
@@ -692,7 +727,7 @@ struct LLMModel {
                 a256(N * F * sizeof(llm_t)) +
                 a256(N * 2 * F * sizeof(llm_t)) + a256(N * qkv_dim * sizeof(llm_t)) +
                 a256((size_t)B * nh * T * d * sizeof(llm_t)) + a256((size_t)B * nkv * T * d * sizeof(llm_t)) * 2 +
-                (cfg.has_linear_layers() ? (a256(N * conv_dim * sizeof(llm_t)) * 2 + a256(N * val_dim * sizeof(llm_t)) * 2 + a256(N * (size_t)(2 * nv) * sizeof(llm_t))) : 0) +
+                (cfg.has_linear_layers() ? (a256(N * in_all_dim * sizeof(llm_t)) + a256(N * conv_dim * sizeof(llm_t)) + a256(N * val_dim * sizeof(llm_t))) : 0) +
                 a256((size_t)ce_chunk * V * sizeof(llm_t)) + a256((size_t)ce_chunk * H * sizeof(llm_t)) * 2 +
                 (lora_cfg.enabled() ? a256(N * 10 * lora_cfg.rank * sizeof(llm_t)) : 0);
             size_t opt_est_bytes = lora_cfg.enabled()
@@ -750,10 +785,8 @@ struct LLMModel {
                 }
             }
             if (need_lin) {
-                act_alloc.reg(&acts[s].gdn_qkv_pre, N * conv_dim);
+                act_alloc.reg(&acts[s].gdn_in_all, N * in_all_dim);
                 act_alloc.reg(&acts[s].gdn_conv_out, N * conv_dim);
-                act_alloc.reg(&acts[s].gdn_z, N * val_dim);
-                act_alloc.reg(&acts[s].gdn_ba, N * (size_t)(2 * nv));
                 act_alloc.reg(&acts[s].gdn_o_normed, N * val_dim);
                 act_alloc.reg(&acts[s].gdn_inv_rms, N * (size_t)nv);
             }
@@ -792,10 +825,8 @@ struct LLMModel {
             act_alloc.reg(&d_attn_gate, N * q_dim);
         }
         if (cfg.has_linear_layers()) {
-            act_alloc.reg(&d_gdn_qkv_pre, N * conv_dim);
+            act_alloc.reg(&d_gdn_in_all, N * in_all_dim);
             act_alloc.reg(&d_gdn_conv_out, N * conv_dim);
-            act_alloc.reg(&d_gdn_z, N * val_dim);
-            act_alloc.reg(&d_gdn_ba, N * (size_t)(2 * nv));
             act_alloc.reg(&d_gdn_o_normed, N * val_dim);
         }
         act_alloc.reg(&logits_chunk, (size_t)ce_chunk * V);
@@ -1251,12 +1282,57 @@ struct LLMModel {
         }
     }
 
+    void lora_gdn_in_fwd(const llm_t* X, const LLMLoRALayer& lo, llm_t* H_in, llm_t* Y_all,
+            int M, int H, int conv_dim, int val_dim, int in_all_dim, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.A_in_qkvz) {
+            llm_t* hbuf = H_in ? H_in : lora_tmp;
+            be->gemm_ex(false, true, M, 2 * r, H, X, H, lo.A_in_qkvz, H, hbuf, 2 * r, stream, 1.0f, 0.0f);
+            be->gemm_ex(false, true, M, conv_dim, r, hbuf + 0, 2 * r, lo.B_in_qkv, r, Y_all + 0,        in_all_dim, stream, sc, 1.0f);
+            be->gemm_ex(false, true, M, val_dim,  r, hbuf + r, 2 * r, lo.B_in_z,   r, Y_all + conv_dim, in_all_dim, stream, sc, 1.0f);
+        } else {
+            lora_single_fwd(X, lo.A_in_qkv, lo.B_in_qkv, nullptr, Y_all, M, conv_dim, H, in_all_dim, 0,        stream);
+            lora_single_fwd(X, lo.A_in_z,   lo.B_in_z,   nullptr, Y_all, M, val_dim,  H, in_all_dim, conv_dim, stream);
+        }
+    }
+
+    void lora_gdn_in_bwd(const llm_t* dY_all, const llm_t* X, const llm_t* H_in,
+            const LLMLoRALayer& lo, LLMLoRAGrads& dlo, llm_t* dX, llm_t* dtmp,
+            int M, int H, int conv_dim, int val_dim, int in_all_dim, bool need_dx, cudaStream_t stream) {
+        if (bypass_lora) return;
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+        if (lo.A_in_qkvz) {
+            const llm_t* hbuf = H_in;
+            if (!hbuf) {
+                be->gemm_ex(false, true, M, 2 * r, H, X, H, lo.A_in_qkvz, H, lora_tmp, 2 * r, stream, 1.0f, 0.0f);
+                hbuf = lora_tmp;
+            }
+            be->dw_fork(stream);
+            be->gemm_ex_dw_f32out(true, false, conv_dim, r, M, dY_all + 0,        in_all_dim, hbuf + 0, 2 * r, dlo.B_in_qkv, r, stream, sc, 1.0f);
+            be->gemm_ex_dw_f32out(true, false, val_dim,  r, M, dY_all + conv_dim, in_all_dim, hbuf + r, 2 * r, dlo.B_in_z,   r, stream, sc, 1.0f);
+            be->gemm_ex(false, false, M, r, conv_dim, dY_all + 0,        in_all_dim, lo.B_in_qkv, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
+            be->gemm_ex(false, false, M, r, val_dim,  dY_all + conv_dim, in_all_dim, lo.B_in_z,   r, dtmp + r, 2 * r, stream, sc, 0.0f);
+            be->dw_fork(stream);
+            be->gemm_ex_dw_f32out(true, false, 2 * r, H, M, dtmp, 2 * r, X, H, dlo.A_in_qkvz, H, stream, 1.0f, 1.0f);
+            if (need_dx) {
+                be->gemm_ex(false, false, M, H, 2 * r, dtmp, 2 * r, lo.A_in_qkvz, H, dX, H, stream, 1.0f, 1.0f);
+            }
+        } else {
+            lora_single_bwd(dY_all, X, nullptr, lo.A_in_qkv, lo.B_in_qkv, dlo.A_in_qkv, dlo.B_in_qkv, dX, dtmp,               M, conv_dim, H, in_all_dim, 0,        need_dx, stream);
+            lora_single_bwd(dY_all, X, nullptr, lo.A_in_z,   lo.B_in_z,   dlo.A_in_z,   dlo.B_in_z,   dX, dtmp + (size_t)M*r, M, val_dim,  H, in_all_dim, conv_dim, need_dx, stream);
+        }
+    }
+
     // Forward a single Transformer / Gated DeltaNet layer l, populating act slot `a` and writing output to `x_out`.
     // In QLoRA mode with M > LLM_NF4_FUSED_MAX_B, overlaps NF4 dequant on dq_stream with GEMMs & attention!
     void layer_forward(int l, const llm_t* x_cur, llm_t* x_out, LLMLayerActs& a,
             int B, int T, cudaStream_t stream,
             const int* doc_ids_d = nullptr, const int* pos_ids_d = nullptr,
-            bool qkv_prefetched = false, const LLMNF4Weight* next_q_first = nullptr) {
+            bool qkv_prefetched = false, const LLMNF4Weight* next_q_first = nullptr,
+            bool save_gdn_ckpt = false) {
         int H = cfg.hidden_size, nh = cfg.num_heads, nkv = cfg.num_kv_heads, d = cfg.head_dim;
         int q_dim = cfg.q_dim(), q_proj_dim = cfg.q_proj_dim(), kv_dim = cfg.kv_dim(), qkv_dim = cfg.qkv_dim();
         int F = cfg.intermediate_size, group = cfg.group_size();
@@ -1265,7 +1341,6 @@ struct LLMModel {
         LLMLayerWeights& w = layers[l];
         bool do_lora = lora_cfg.enabled() && !bypass_lora;
         bool async_nf4 = is_qlora && (N > LLM_NF4_FUSED_MAX_B);
-        int r = lora_cfg.rank;
 
         if (async_nf4 && !qkv_prefetched) {
             nf4_prefetch(0, layer_first_q(l), stream);
@@ -1275,45 +1350,43 @@ struct LLMModel {
         launch_llm_rmsnorm_fwd(a.u1, a.inv_rms1, x_cur, w.norm1, N, H, cfg.rms_norm_eps, stream, cfg.norm_add_one);
 
         if (cfg.is_linear_layer(l)) {
-            // 2-4 (Linear Attention): Qwen3.5 Gated DeltaNet!
+            // 2-4 (Linear Attention): Qwen3.5 Gated DeltaNet with fused w_in_all + BF16-TC chunk scan!
             int nk = cfg.lin_num_k_heads, nv = cfg.lin_num_v_heads;
             int dk = cfg.lin_head_k_dim, dv = cfg.lin_head_v_dim;
-            int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+            int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim(), in_all_dim = cfg.lin_in_all_dim();
             int T_pad = ((T + LLM_GDN_CHUNK - 1) / LLM_GDN_CHUNK) * LLM_GDN_CHUNK;
+            llm_t* gdn_z_ptr  = a.gdn_in_all + conv_dim;
+            llm_t* gdn_ba_ptr = a.gdn_in_all + conv_dim + val_dim;
 
             if (async_nf4) {
                 nf4_wait(0, stream);
                 nf4_prefetch(1, w.q_in_z, stream);
-                be->linear_fwd(a.u1, q_dequant_buf[0], a.gdn_qkv_pre, N, conv_dim, H, stream);
-            } else {
-                weight_linear_fwd(a.u1, w.w_in_qkv, w.q_in_qkv, a.gdn_qkv_pre, N, conv_dim, H, stream, &w.fp8_in_qkv);
-            }
-            if (do_lora) {
-                lora_single_fwd(a.u1, lora[l].A_in_qkv, lora[l].B_in_qkv, a.lora_h_qkv, a.gdn_qkv_pre, N, conv_dim, H, conv_dim, 0, stream);
-            }
-
-            if (async_nf4) {
+                be->gemm_ex(false, true, N, conv_dim, H, a.u1, H, q_dequant_buf[0], H, a.gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
                 nf4_wait(1, stream);
-                be->linear_fwd(a.u1, q_dequant_buf[1], a.gdn_z, N, val_dim, H, stream);
-                nf4_prefetch(1, w.q_out_proj, stream); // overlaps q_out_proj with in_ba + conv1d + GDN chunk + RMSNormGated!
+                be->gemm_ex(false, true, N, val_dim, H, a.u1, H, q_dequant_buf[1], H, gdn_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                nf4_prefetch(1, w.q_out_proj, stream);
+                be->gemm_ex(false, true, N, 2 * nv, H, a.u1, H, w.w_in_ba, H, gdn_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
+            } else if (is_qlora) {
+                launch_llm_nf4_dequant(q_dequant_buf[0], w.q_in_qkv, stream);
+                be->gemm_ex(false, true, N, conv_dim, H, a.u1, H, q_dequant_buf[0], H, a.gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
+                launch_llm_nf4_dequant(q_dequant_buf[0], w.q_in_z, stream);
+                be->gemm_ex(false, true, N, val_dim, H, a.u1, H, q_dequant_buf[0], H, gdn_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                be->gemm_ex(false, true, N, 2 * nv, H, a.u1, H, w.w_in_ba, H, gdn_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
             } else {
-                weight_linear_fwd(a.u1, w.w_in_z, w.q_in_z, a.gdn_z, N, val_dim, H, stream, &w.fp8_in_z);
+                weight_linear_fwd(a.u1, w.w_in_all, w.q_in_qkv, a.gdn_in_all, N, in_all_dim, H, stream, &w.fp8_in_all);
             }
             if (do_lora) {
-                lora_single_fwd(a.u1, lora[l].A_in_z, lora[l].B_in_z,
-                    a.lora_h_qkv ? (a.lora_h_qkv + (size_t)N * r) : nullptr, a.gdn_z, N, val_dim, H, val_dim, 0, stream);
+                lora_gdn_in_fwd(a.u1, lora[l], a.lora_h_qkv, a.gdn_in_all, N, H, conv_dim, val_dim, in_all_dim, stream);
             }
-
-            be->linear_fwd(a.u1, w.w_in_ba, a.gdn_ba, N, 2 * nv, H, stream);
 
             llm_gdn_conv1d_silu_fwd_kernel<<<llm_grid((long)N * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                a.gdn_conv_out, a.gdn_qkv_pre, w.w_conv1d, doc_ids_d, B, T, conv_dim);
+                a.gdn_conv_out, a.gdn_in_all, w.w_conv1d, doc_ids_d, B, T, conv_dim, in_all_dim);
 
-            launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, a.gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
-                doc_ids_d, B, T, nk, nv, dk, dv, false, nullptr, stream);
+            launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, gdn_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                doc_ids_d, B, T, nk, nv, dk, dv, save_gdn_ckpt, nullptr, stream, in_all_dim);
 
-            llm_gdn_rmsnorm_gated_fwd_from_f32_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
-                a.gdn_o_normed, a.gdn_inv_rms, gdn_sc.O, a.gdn_z, w.gdn_norm, B, T, T_pad, nv, dv, cfg.rms_norm_eps);
+            llm_gdn_rmsnorm_gated_fwd_from_chunk_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
+                a.gdn_o_normed, a.gdn_inv_rms, gdn_sc.O, gdn_z_ptr, w.gdn_norm, B, T, T_pad, nv, dv, cfg.rms_norm_eps, in_all_dim);
 
             if (async_nf4) {
                 nf4_wait(1, stream);
@@ -1443,7 +1516,7 @@ struct LLMModel {
             int slot = (l < stored_layers) ? l : stored_layers;
             const LLMNF4Weight* next_q = (async_nf4 && l + 1 < L) ? &layer_first_q(l + 1) : nullptr;
             layer_forward(l, x_in[l], x_in[l + 1], acts[slot], B, T, stream, doc_ids_d, pos_ids_d,
-                async_nf4, next_q);
+                async_nf4, next_q, l == last_lin_layer);
         }
 
         launch_llm_rmsnorm_fwd(h_final, inv_rms_final, x_in[L], final_norm, N, H, cfg.rms_norm_eps, stream, cfg.norm_add_one);
@@ -1512,7 +1585,7 @@ struct LLMModel {
             // Layer L-1 already sits in acts[stored_layers] from layers_forward -> skip recompute for l == L-1!
             bool need_recompute = (l >= stored_layers && l < L - 1);
             if (need_recompute) {
-                layer_forward(l, x_in[l], tmp_h, a, B, T, stream, doc_ids_d, pos_ids_d, false, nullptr);
+                layer_forward(l, x_in[l], tmp_h, a, B, T, stream, doc_ids_d, pos_ids_d, false, nullptr, true);
                 // After layer_forward with async_nf4, q_dequant_buf[1] ALREADY holds w.q_down!
             }
 
@@ -1558,8 +1631,12 @@ struct LLMModel {
             if (cfg.is_linear_layer(l)) {
                 int nk = cfg.lin_num_k_heads, nv = cfg.lin_num_v_heads;
                 int dk = cfg.lin_head_k_dim, dv = cfg.lin_head_v_dim;
-                int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim();
+                int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim(), in_all_dim = cfg.lin_in_all_dim();
                 int T_pad = ((T + LLM_GDN_CHUNK - 1) / LLM_GDN_CHUNK) * LLM_GDN_CHUNK;
+                const llm_t* gdn_z_ptr  = a.gdn_in_all + conv_dim;
+                const llm_t* gdn_ba_ptr = a.gdn_in_all + conv_dim + val_dim;
+                llm_t* dgdn_z_ptr       = d_gdn_in_all + conv_dim;
+                llm_t* dgdn_ba_ptr      = d_gdn_in_all + conv_dim + val_dim;
 
                 // 1. out_proj backward -> d_gdn_o_normed
                 if (do_full) be->linear_bwd_dw_async(d_x_mid, a.gdn_o_normed, grads[l].w_out_proj, N, H, val_dim, stream, 1.0f, 1.0f);
@@ -1575,71 +1652,66 @@ struct LLMModel {
                         lora_grads[l].A_out, lora_grads[l].B_out, d_gdn_o_normed, dtmp_o, N, H, val_dim, H, 0, true, stream);
                 }
 
-                // 2. Refresh shared GDN chunk forward intermediates & S_ckpt for layer l
-                launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, a.gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
-                    doc_ids_d, B, T, nk, nv, dk, dv, true, nullptr, stream);
+                // 2. Refresh shared GDN chunk forward intermediates & S_ckpt (SKIP if already live from recompute or last_lin_layer!)
+                if (!need_recompute && l != last_lin_layer) {
+                    launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, gdn_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        doc_ids_d, B, T, nk, nv, dk, dv, true, nullptr, stream, in_all_dim);
+                }
 
-                // 3. Qwen3_5RMSNormGated backward -> gdn_sc.dO (zero-padded!), d_gdn_z, grads[l].gdn_norm_f32
+                // 3. Qwen3_5RMSNormGated backward -> gdn_sc.dO (zero-padded!), dgdn_z_ptr, grads[l].gdn_norm_f32
                 if (T < T_pad) {
-                    LLM_CUDA_CHECK(cudaMemsetAsync(gdn_sc.dO, 0, (size_t)B * nv * T_pad * dv * sizeof(float), stream));
+                    LLM_CUDA_CHECK(cudaMemsetAsync(gdn_sc.dO, 0, (size_t)B * nv * T_pad * dv * sizeof(llm_t), stream));
                 }
                 llm_gdn_rmsnorm_gated_bwd_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
-                    gdn_sc.dO, d_gdn_z, do_full ? grads[l].gdn_norm_f32 : nullptr,
-                    d_gdn_o_normed, gdn_sc.O, a.gdn_z, w.gdn_norm, a.gdn_inv_rms, B, T, T_pad, nv, dv);
+                    gdn_sc.dO, dgdn_z_ptr, do_full ? grads[l].gdn_norm_f32 : nullptr,
+                    d_gdn_o_normed, gdn_sc.O, gdn_z_ptr, w.gdn_norm, a.gdn_inv_rms, B, T, T_pad, nv, dv, in_all_dim, in_all_dim);
 
-                // 4. Chunkwise DeltaNet backward -> d_gdn_conv_out, d_gdn_ba, d_A_log, d_dt_bias
-                launch_llm_gdn_chunk_bwd(be, gdn_sc, d_gdn_conv_out, d_gdn_ba,
+                // 4. Chunkwise DeltaNet backward -> d_gdn_conv_out, dgdn_ba_ptr, d_A_log, d_dt_bias
+                launch_llm_gdn_chunk_bwd(be, gdn_sc, d_gdn_conv_out, dgdn_ba_ptr,
                     do_full ? grads[l].gdn_A_log_f32 : nullptr,
                     do_full ? grads[l].gdn_dt_bias_f32 : nullptr,
-                    a.gdn_conv_out, a.gdn_ba, w.gdn_A_log, w.gdn_dt_bias, doc_ids_d,
-                    B, T, nk, nv, dk, dv, stream);
+                    a.gdn_conv_out, gdn_ba_ptr, w.gdn_A_log, w.gdn_dt_bias, doc_ids_d,
+                    B, T, nk, nv, dk, dv, stream, in_all_dim, in_all_dim);
 
-                // 5. Causal conv1d + SiLU backward (in-place du into d_gdn_conv_out, then dx -> d_gdn_qkv_pre)
+                // 5. Causal conv1d + SiLU backward (in-place du into d_gdn_conv_out, then dx -> d_gdn_in_all[0..conv_dim])
                 llm_gdn_conv1d_silu_bwd_du_kernel<<<llm_grid((long)N * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    d_gdn_conv_out, d_gdn_conv_out, a.gdn_qkv_pre, w.w_conv1d, doc_ids_d, B, T, conv_dim);
+                    d_gdn_conv_out, d_gdn_conv_out, a.gdn_in_all, w.w_conv1d, doc_ids_d, B, T, conv_dim, in_all_dim);
                 llm_gdn_conv1d_bwd_dx_kernel<<<llm_grid((long)N * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    d_gdn_qkv_pre, d_gdn_conv_out, w.w_conv1d, doc_ids_d, B, T, conv_dim);
+                    d_gdn_in_all, d_gdn_conv_out, w.w_conv1d, doc_ids_d, B, T, conv_dim, in_all_dim);
                 if (do_full) {
                     llm_gdn_conv1d_bwd_dw_kernel<<<(conv_dim + 7) / 8, 256, 0, stream>>>(
-                        grads[l].w_conv1d_f32, d_gdn_conv_out, a.gdn_qkv_pre, doc_ids_d, B, T, conv_dim);
+                        grads[l].w_conv1d_f32, d_gdn_conv_out, a.gdn_in_all, doc_ids_d, B, T, conv_dim, in_all_dim);
                 }
 
-                // 6. Input projections backward (in_proj_z, in_proj_ba, in_proj_qkv -> sum into tmp_h)
+                // 6. Fused input projection backward (1 single GEMM for non-QLoRA!)
                 if (do_full) {
-                    be->linear_bwd_dw_async(d_gdn_z, a.u1, grads[l].w_in_z, N, val_dim, H, stream, 1.0f, 1.0f);
-                    be->linear_bwd_dw_async(d_gdn_ba, a.u1, grads[l].w_in_ba, N, 2 * nv, H, stream, 1.0f, 1.0f);
-                    be->linear_bwd_dw_async(d_gdn_qkv_pre, a.u1, grads[l].w_in_qkv, N, conv_dim, H, stream, 1.0f, 1.0f);
+                    be->linear_bwd_dw_async(d_gdn_in_all, a.u1, grads[l].w_in_all, N, in_all_dim, H, stream, 1.0f, 1.0f);
                 }
                 if (need_dx_in) {
                     if (async_nf4) {
                         nf4_wait(0, stream);
                         nf4_prefetch(1, w.q_in_qkv, stream);
-                        be->linear_bwd_dx(d_gdn_z, q_dequant_buf[0], tmp_h, N, val_dim, H, stream);
-                        be->gemm(false, false, N, H, 2 * nv, d_gdn_ba, w.w_in_ba, tmp_h, stream, 1.0f, 1.0f);
+                        be->gemm_ex(false, false, N, H, val_dim, dgdn_z_ptr, in_all_dim, q_dequant_buf[0], H, tmp_h, H, stream, 1.0f, 0.0f);
+                        be->gemm_ex(false, false, N, H, 2 * nv,  dgdn_ba_ptr, in_all_dim, w.w_in_ba, H, tmp_h, H, stream, 1.0f, 1.0f);
                         nf4_wait(1, stream);
-                        be->gemm(false, false, N, H, conv_dim, d_gdn_qkv_pre, q_dequant_buf[1], tmp_h, stream, 1.0f, 1.0f);
+                        be->gemm_ex(false, false, N, H, conv_dim, d_gdn_in_all, in_all_dim, q_dequant_buf[1], H, tmp_h, H, stream, 1.0f, 1.0f);
                         if (l > 0 && (l - 1) < stored_layers) {
                             nf4_prefetch(1, layers[l - 1].q_down, stream);
                             down_prefetched = true;
                         }
+                    } else if (is_qlora) {
+                        launch_llm_nf4_dequant(q_dequant_buf[0], w.q_in_z, stream);
+                        be->gemm_ex(false, false, N, H, val_dim, dgdn_z_ptr, in_all_dim, q_dequant_buf[0], H, tmp_h, H, stream, 1.0f, 0.0f);
+                        be->gemm_ex(false, false, N, H, 2 * nv,  dgdn_ba_ptr, in_all_dim, w.w_in_ba, H, tmp_h, H, stream, 1.0f, 1.0f);
+                        launch_llm_nf4_dequant(q_dequant_buf[0], w.q_in_qkv, stream);
+                        be->gemm_ex(false, false, N, H, conv_dim, d_gdn_in_all, in_all_dim, q_dequant_buf[0], H, tmp_h, H, stream, 1.0f, 1.0f);
                     } else {
-                        weight_linear_bwd_dx(d_gdn_z, w.w_in_z, w.q_in_z, tmp_h, N, val_dim, H, stream, nullptr);
-                        be->gemm(false, false, N, H, 2 * nv, d_gdn_ba, w.w_in_ba, tmp_h, stream, 1.0f, 1.0f);
-                        if (is_qlora) {
-                            launch_llm_nf4_dequant(q_dequant_buf[0], w.q_in_qkv, stream);
-                            be->gemm(false, false, N, H, conv_dim, d_gdn_qkv_pre, q_dequant_buf[0], tmp_h, stream, 1.0f, 1.0f);
-                        } else {
-                            be->gemm(false, false, N, H, conv_dim, d_gdn_qkv_pre, w.w_in_qkv, tmp_h, stream, 1.0f, 1.0f);
-                        }
+                        weight_linear_bwd_dx(d_gdn_in_all, w.w_in_all, w.q_in_qkv, tmp_h, N, in_all_dim, H, stream, nullptr);
                     }
                 }
                 if (do_lora) {
-                    lora_single_bwd(d_gdn_z, a.u1, a.lora_h_qkv ? (a.lora_h_qkv + (size_t)N * r) : nullptr,
-                        lora[l].A_in_z, lora[l].B_in_z, lora_grads[l].A_in_z, lora_grads[l].B_in_z,
-                        tmp_h, dtmp_qkv, N, val_dim, H, val_dim, 0, need_dx_in, stream);
-                    lora_single_bwd(d_gdn_qkv_pre, a.u1, a.lora_h_qkv,
-                        lora[l].A_in_qkv, lora[l].B_in_qkv, lora_grads[l].A_in_qkv, lora_grads[l].B_in_qkv,
-                        tmp_h, dtmp_qkv ? (dtmp_qkv + (size_t)N * r) : nullptr, N, conv_dim, H, conv_dim, 0, need_dx_in, stream);
+                    lora_gdn_in_bwd(d_gdn_in_all, a.u1, a.lora_h_qkv, lora[l], lora_grads[l], tmp_h, dtmp_qkv,
+                        N, H, conv_dim, val_dim, in_all_dim, need_dx_in, stream);
                 }
                 if (need_dx_in) {
                     launch_llm_rmsnorm_bwd(g_nxt, do_full ? grads[l].norm1_f32 : nullptr,

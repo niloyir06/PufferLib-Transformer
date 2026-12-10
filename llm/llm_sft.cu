@@ -78,9 +78,13 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
                 trainable += (size_t)r * In + (size_t)Out * r;
             };
             if (m.cfg.is_linear_layer(l)) {
-                add_ab(m.lora[l].A_in_qkv, m.lora[l].B_in_qkv, m.lora_grads[l].A_in_qkv, m.lora_grads[l].B_in_qkv, conv_dim, H);
-                add_ab(m.lora[l].A_in_z,   m.lora[l].B_in_z,   m.lora_grads[l].A_in_z,   m.lora_grads[l].B_in_z,   val_dim,  H);
-                add_ab(m.lora[l].A_out,    m.lora[l].B_out,    m.lora_grads[l].A_out,    m.lora_grads[l].B_out,    H,        val_dim);
+                if (m.lora[l].A_in_qkvz) {
+                    opt.add_param(m.lora[l].A_in_qkvz, m.lora_grads[l].A_in_qkvz, (size_t)2 * r * H, 2 * r, H, true, false);
+                    opt.add_param(m.lora[l].B_in_qkv, m.lora_grads[l].B_in_qkv, (size_t)conv_dim * r, conv_dim, r, true, false);
+                    opt.add_param(m.lora[l].B_in_z,   m.lora_grads[l].B_in_z,   (size_t)val_dim * r,  val_dim,  r, true, false);
+                    trainable += (size_t)2 * r * H + (size_t)(conv_dim + val_dim) * r;
+                }
+                add_ab(m.lora[l].A_out, m.lora[l].B_out, m.lora_grads[l].A_out, m.lora_grads[l].B_out, H, val_dim);
             } else {
                 if (m.lora[l].Aqkv) {
                     opt.add_param(m.lora[l].Aqkv, m.lora_grads[l].Aqkv, (size_t)3 * r * H, 3 * r, H, true, false);

@@ -1069,7 +1069,7 @@ struct LLMGenerator {
 
     LLMAllocator alloc;
     llm_t* kv_cache = nullptr;      // (num_full_layers, 2, max_B, nkv, max_T, d)
-    float* gdn_S_cache = nullptr;   // (num_lin_layers, max_B, nv, dk, dv) FP32 recurrent state!
+    llm_gdn_state_t* gdn_S_cache = nullptr; // (num_lin_layers, max_B, nv, dk, dv) FP16 (BF16) or FP32
     llm_t* gdn_conv_cache = nullptr;// (num_lin_layers, max_B, conv_dim, 3) causal conv1d state!
     llm_t* x_cur = nullptr;         // (max_B, H)
     llm_t* x_nxt = nullptr;         // (max_B, H)
@@ -1078,11 +1078,9 @@ struct LLMGenerator {
     llm_t* Q_cur = nullptr;         // (max_B, nh, d)
     llm_t* attn_gate = nullptr;     // (max_B, q_dim) optional (Qwen3.5)
     llm_t* o_flat = nullptr;        // (max_B, q_dim)
-    // Decode GDN scratch
-    llm_t* gdn_qkv = nullptr;       // (max_B, conv_dim)
+    // Decode GDN scratch (fused [qkv, z, ba] = in_all_dim!)
+    llm_t* gdn_in_all = nullptr;    // (max_B, in_all_dim)
     llm_t* gdn_conv_out = nullptr;  // (max_B, conv_dim)
-    llm_t* gdn_z = nullptr;         // (max_B, val_dim)
-    llm_t* gdn_ba = nullptr;        // (max_B, 2*nv)
     llm_t* gdn_o = nullptr;         // (max_B, val_dim)
     llm_t* x_mid = nullptr;         // (max_B, H)
     llm_t* u2 = nullptr;            // (max_B, H)
@@ -1105,12 +1103,12 @@ struct LLMGenerator {
     llm_t* pf_P = nullptr;          // (max_B, nh, pf_max_T, pf_max_T) only if !use_flash
     llm_t* pf_tmp_o = nullptr;      // (max_B, nh, pf_max_T, d) only if !use_flash
     llm_t* pf_o = nullptr;          // (max_B * pf_max_T, q_dim)
-    // Prefill GDN scratch
-    llm_t* pf_gdn_qkv = nullptr;      // (max_B * pf_max_T, conv_dim)
+    // Prefill GDN scratch (fused [qkv, z, ba] = in_all_dim + B=1 chunkwise TC scratch!)
+    llm_t* pf_gdn_in_all = nullptr;   // (max_B * pf_max_T, in_all_dim)
     llm_t* pf_gdn_conv_out = nullptr; // (max_B * pf_max_T, conv_dim)
-    llm_t* pf_gdn_z = nullptr;        // (max_B * pf_max_T, val_dim)
-    llm_t* pf_gdn_ba = nullptr;       // (max_B * pf_max_T, 2*nv)
     llm_t* pf_gdn_o = nullptr;        // (max_B * pf_max_T, val_dim)
+    int*   d_tail_span = nullptr;     // (2,) {off, len} for chunkwise prefill tail rem < 64
+    LLMGDNChunkScratch pf_gdn_sc;
     llm_t* pf_xmid = nullptr;       // (max_B * pf_max_T, H)
     llm_t* pf_fpre = nullptr;       // (max_B * pf_max_T, 2*F)
     llm_t* pf_fact = nullptr;       // (max_B * pf_max_T, F)
@@ -1159,7 +1157,7 @@ struct LLMGenerator {
         int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), qkv_dim = c.qkv_dim(), F = c.intermediate_size;
-        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim(), in_all_dim = c.lin_in_all_dim();
         int nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
         use_flash = m->be->use_ampere_fa && LLM_USE_BF16 && (d == 64 || d == 128 || d == 256);
 
@@ -1179,16 +1177,14 @@ struct LLMGenerator {
         if (num_lin_layers > 0) {
             alloc.reg(&gdn_S_cache, (size_t)num_lin_layers * max_B * nv * dk * dv);
             alloc.reg(&gdn_conv_cache, (size_t)num_lin_layers * max_B * conv_dim * 3);
-            alloc.reg(&gdn_qkv, (size_t)max_B * conv_dim);
+            alloc.reg(&gdn_in_all, (size_t)max_B * in_all_dim);
             alloc.reg(&gdn_conv_out, (size_t)max_B * conv_dim);
-            alloc.reg(&gdn_z, (size_t)max_B * val_dim);
-            alloc.reg(&gdn_ba, (size_t)max_B * (size_t)(2 * nv));
             alloc.reg(&gdn_o, (size_t)max_B * val_dim);
-            alloc.reg(&pf_gdn_qkv, N_pf * conv_dim);
+            alloc.reg(&pf_gdn_in_all, N_pf * in_all_dim);
             alloc.reg(&pf_gdn_conv_out, N_pf * conv_dim);
-            alloc.reg(&pf_gdn_z, N_pf * val_dim);
-            alloc.reg(&pf_gdn_ba, N_pf * (size_t)(2 * nv));
             alloc.reg(&pf_gdn_o, N_pf * val_dim);
+            alloc.reg(&d_tail_span, 2);
+            pf_gdn_sc.init(1, pf_T, nv, dk, dv, false);
         }
         alloc.reg(&x_cur, (size_t)max_B * H);
         alloc.reg(&x_nxt, (size_t)max_B * H);
@@ -1267,7 +1263,7 @@ struct LLMGenerator {
         const auto& c = m->cfg;
         size_t s_tot = (size_t)num_lin_layers * max_B * c.lin_num_v_heads * c.lin_head_k_dim * c.lin_head_v_dim;
         size_t c_tot = (size_t)num_lin_layers * max_B * c.lin_conv_dim() * 3;
-        LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache, 0, s_tot * sizeof(float), stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache, 0, s_tot * sizeof(llm_gdn_state_t), stream));
         LLM_CUDA_CHECK(cudaMemsetAsync(gdn_conv_cache, 0, c_tot * sizeof(llm_t), stream));
     }
 
@@ -1290,7 +1286,7 @@ struct LLMGenerator {
         int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
         int F = c.intermediate_size, group = c.group_size();
         int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
-        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim(), in_all_dim = c.lin_in_all_dim();
         int N = B * P_len;
         float scale = 1.0f / sqrtf((float)d);
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
@@ -1306,10 +1302,17 @@ struct LLMGenerator {
             doc_ptr = pf_doc_ids;
             pos_ptr = pf_pos_ids;
         }
+        bool use_chunk_pf = (num_lin_layers > 0 && B == 1 && P_len >= LLM_GDN_CHUNK && P_len <= pf_max_T && prompt_starts_d == nullptr);
+        int T_chunks = use_chunk_pf ? ((P_len / LLM_GDN_CHUNK) * LLM_GDN_CHUNK) : 0;
+        int T_rem = P_len - T_chunks;
         if (num_lin_layers > 0) {
             zero_all_gdn_state(stream);
             llm_build_prefill_gdn_spans_kernel<<<llm_grid(B), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_slot_off, d_chunk_len, prompt_starts_d, B, P_len);
+            if (use_chunk_pf && T_rem > 0) {
+                int h_tail[2] = {T_chunks, T_rem};
+                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tail_span, h_tail, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
+            }
         }
 
         bool async_nf4 = m->is_qlora && (N > LLM_NF4_FUSED_MAX_B);
@@ -1324,35 +1327,50 @@ struct LLMGenerator {
 
             if (c.is_linear_layer(l)) {
                 int li = layer_lin_idx[l];
-                float* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
+                llm_gdn_state_t* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
                 llm_t* conv_layer = gdn_conv_cache + (size_t)li * gdn_c_layer_stride;
+                llm_t* pf_z_ptr  = pf_gdn_in_all + conv_dim;
+                llm_t* pf_ba_ptr = pf_gdn_in_all + conv_dim + val_dim;
 
                 if (async_nf4) {
                     m->nf4_wait(0, stream);
                     m->nf4_prefetch(1, w.q_in_z, stream);
-                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_gdn_qkv, N, conv_dim, H, stream);
-                } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_qkv, w.q_in_qkv, pf_gdn_qkv, N, conv_dim, H, stream, &w.fp8_in_qkv, max_B * pf_max_T);
-                }
-                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, pf_gdn_qkv, N, conv_dim, H, conv_dim, 0, stream);
-
-                if (async_nf4) {
+                    m->be->gemm_ex(false, true, N, conv_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_wait(1, stream);
-                    m->be->linear_fwd(pf_u, m->q_dequant_buf[1], pf_gdn_z, N, val_dim, H, stream);
+                    m->be->gemm_ex(false, true, N, val_dim, H, pf_u, H, m->q_dequant_buf[1], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_prefetch(1, w.q_out_proj, stream);
+                    m->be->gemm_ex(false, true, N, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                } else if (m->is_qlora) {
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_qkv, stream);
+                    m->be->gemm_ex(false, true, N, conv_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_z, stream);
+                    m->be->gemm_ex(false, true, N, val_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                    m->be->gemm_ex(false, true, N, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_z, w.q_in_z, pf_gdn_z, N, val_dim, H, stream, &w.fp8_in_z, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T);
                 }
-                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_z, m->lora[l].B_in_z, pf_gdn_z, N, val_dim, H, val_dim, 0, stream);
-
-                m->be->linear_fwd(pf_u, w.w_in_ba, pf_gdn_ba, N, 2 * nv, H, stream);
+                if (do_lora) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    pf_gdn_conv_out, conv_layer, pf_gdn_qkv, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim);
-                launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
-                    d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream);
-                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
-                    pf_gdn_o, pf_gdn_o, pf_gdn_z, w.gdn_norm, N, nv, dv, c.rms_norm_eps);
+                    pf_gdn_conv_out, conv_layer, pf_gdn_in_all, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim, in_all_dim);
+                if (use_chunk_pf) {
+                    launch_llm_gdn_chunk_fwd(m->be, pf_gdn_sc, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        nullptr, 1, T_chunks, nk, nv, dk, dv, false, S_layer, stream, in_all_dim);
+                    llm_gdn_rmsnorm_gated_fwd_from_chunk_kernel<<<(T_chunks * nv + 7) / 8, 256, 0, stream>>>(
+                        pf_gdn_o, nullptr, pf_gdn_sc.O, pf_z_ptr, w.gdn_norm, 1, T_chunks, T_chunks, nv, dv, c.rms_norm_eps, in_all_dim);
+                    if (T_rem > 0) {
+                        launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                            d_tail_span, d_tail_span + 1, 1, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                        llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(T_rem * nv + 7) / 8, 256, 0, stream>>>(
+                            pf_gdn_o + (size_t)T_chunks * val_dim, pf_gdn_o + (size_t)T_chunks * val_dim,
+                            pf_z_ptr + (size_t)T_chunks * in_all_dim, w.gdn_norm, T_rem, nv, dv, c.rms_norm_eps, in_all_dim);
+                    }
+                } else {
+                    launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                    llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
+                        pf_gdn_o, pf_gdn_o, pf_z_ptr, w.gdn_norm, N, nv, dv, c.rms_norm_eps, in_all_dim);
+                }
 
                 if (async_nf4) {
                     m->nf4_wait(1, stream);
@@ -1466,7 +1484,7 @@ struct LLMGenerator {
         int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
         int F = c.intermediate_size;
         int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
-        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim(), in_all_dim = c.lin_in_all_dim();
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
         size_t gdn_S_layer_stride = (size_t)max_B * nv * dk * dv;
         size_t gdn_c_layer_stride = (size_t)max_B * conv_dim * 3;
@@ -1490,35 +1508,36 @@ struct LLMGenerator {
 
             if (c.is_linear_layer(l)) {
                 int li = layer_lin_idx[l];
-                float* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
+                llm_gdn_state_t* S_layer = gdn_S_cache + (size_t)li * gdn_S_layer_stride;
                 llm_t* conv_layer = gdn_conv_cache + (size_t)li * gdn_c_layer_stride;
+                llm_t* dec_z_ptr  = gdn_in_all + conv_dim;
+                llm_t* dec_ba_ptr = gdn_in_all + conv_dim + val_dim;
 
                 if (async_nf4) {
                     m->nf4_wait(0, stream);
                     m->nf4_prefetch(1, w.q_in_z, stream);
-                    m->be->linear_fwd(u1, m->q_dequant_buf[0], gdn_qkv, B, conv_dim, H, stream);
-                } else {
-                    m->weight_linear_fwd(u1, w.w_in_qkv, w.q_in_qkv, gdn_qkv, B, conv_dim, H, stream, &w.fp8_in_qkv, max_B);
-                }
-                if (do_lora) lora_fwd_gen(u1, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, gdn_qkv, B, conv_dim, H, conv_dim, 0, stream);
-
-                if (async_nf4) {
+                    m->be->gemm_ex(false, true, B, conv_dim, H, u1, H, m->q_dequant_buf[0], H, gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_wait(1, stream);
-                    m->be->linear_fwd(u1, m->q_dequant_buf[1], gdn_z, B, val_dim, H, stream);
+                    m->be->gemm_ex(false, true, B, val_dim, H, u1, H, m->q_dequant_buf[1], H, dec_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_prefetch(1, w.q_out_proj, stream);
+                    m->be->gemm_ex(false, true, B, 2 * nv, H, u1, H, w.w_in_ba, H, dec_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                } else if (m->is_qlora) {
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_qkv, stream);
+                    m->be->gemm_ex(false, true, B, conv_dim, H, u1, H, m->q_dequant_buf[0], H, gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_z, stream);
+                    m->be->gemm_ex(false, true, B, val_dim, H, u1, H, m->q_dequant_buf[0], H, dec_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                    m->be->gemm_ex(false, true, B, 2 * nv, H, u1, H, w.w_in_ba, H, dec_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(u1, w.w_in_z, w.q_in_z, gdn_z, B, val_dim, H, stream, &w.fp8_in_z, max_B);
+                    m->weight_linear_fwd(u1, w.w_in_all, w.q_in_qkv, gdn_in_all, B, in_all_dim, H, stream, &w.fp8_in_all, max_B);
                 }
-                if (do_lora) lora_fwd_gen(u1, m->lora[l].A_in_z, m->lora[l].B_in_z, gdn_z, B, val_dim, H, val_dim, 0, stream);
-
-                m->be->linear_fwd(u1, w.w_in_ba, gdn_ba, B, 2 * nv, H, stream);
+                if (do_lora) m->lora_gdn_in_fwd(u1, m->lora[l], pf_lora_tmp, gdn_in_all, B, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_decode_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    gdn_conv_out, conv_layer, gdn_qkv, w.w_conv1d, B, conv_dim, finished_d);
-                launch_llm_gdn_recurrent(gdn_o, S_layer, gdn_conv_out, gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
-                    nullptr, nullptr, B, nk, nv, dk, dv, stream, finished_d);
+                    gdn_conv_out, conv_layer, gdn_in_all, w.w_conv1d, B, conv_dim, finished_d, in_all_dim);
+                launch_llm_gdn_recurrent(gdn_o, S_layer, gdn_conv_out, dec_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                    nullptr, nullptr, B, nk, nv, dk, dv, stream, finished_d, in_all_dim);
                 llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256, 0, stream>>>(
-                    gdn_o, gdn_o, gdn_z, w.gdn_norm, B, nv, dv, c.rms_norm_eps);
+                    gdn_o, gdn_o, dec_z_ptr, w.gdn_norm, B, nv, dv, c.rms_norm_eps, in_all_dim);
 
                 if (async_nf4) {
                     m->nf4_wait(1, stream);
@@ -1622,7 +1641,7 @@ struct LLMGenerator {
         int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
         int F = c.intermediate_size;
         int nk = c.lin_num_k_heads, nv = c.lin_num_v_heads, dk = c.lin_head_k_dim, dv = c.lin_head_v_dim;
-        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim();
+        int conv_dim = c.lin_conv_dim(), val_dim = c.lin_val_dim(), in_all_dim = c.lin_in_all_dim();
         size_t kv_layer_stride = (size_t)max_B * nkv * max_T * d;
         size_t kv_slot_stride = (size_t)nkv * max_T * d;
         size_t gdn_S_slot_stride = (size_t)nv * dk * dv;
@@ -1637,6 +1656,15 @@ struct LLMGenerator {
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_slot_off, h_slot_off, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_chunk_len, h_slot_len, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
 
+        bool use_chunk_pf = (num_lin_layers > 0 && B == 1 && N_tot >= LLM_GDN_CHUNK && N_tot <= pf_max_T
+            && h_slot_off[0] == 0 && h_slot_len[0] == N_tot);
+        int T_chunks = use_chunk_pf ? ((N_tot / LLM_GDN_CHUNK) * LLM_GDN_CHUNK) : 0;
+        int T_rem = N_tot - T_chunks;
+        if (use_chunk_pf && T_rem > 0) {
+            int h_tail[2] = {T_chunks, T_rem};
+            LLM_CUDA_CHECK(cudaMemcpyAsync(d_tail_span, h_tail, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
+        }
+
         if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layer_first_q(0), stream);
 
         llm_embed_fwd_kernel<<<llm_grid((long)N_tot * H), LLM_BLOCK_SIZE, 0, stream>>>(
@@ -1649,35 +1677,50 @@ struct LLMGenerator {
 
             if (c.is_linear_layer(l)) {
                 int li = layer_lin_idx[l];
-                float* S_layer = gdn_S_cache + ((size_t)li * max_B + (size_t)slot_offset) * gdn_S_slot_stride;
+                llm_gdn_state_t* S_layer = gdn_S_cache + ((size_t)li * max_B + (size_t)slot_offset) * gdn_S_slot_stride;
                 llm_t* conv_layer = gdn_conv_cache + ((size_t)li * max_B + (size_t)slot_offset) * gdn_c_slot_stride;
+                llm_t* pf_z_ptr  = pf_gdn_in_all + conv_dim;
+                llm_t* pf_ba_ptr = pf_gdn_in_all + conv_dim + val_dim;
 
                 if (async_nf4) {
                     m->nf4_wait(0, stream);
                     m->nf4_prefetch(1, w.q_in_z, stream);
-                    m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_gdn_qkv, N_tot, conv_dim, H, stream);
-                } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_qkv, w.q_in_qkv, pf_gdn_qkv, N_tot, conv_dim, H, stream, &w.fp8_in_qkv, max_B * pf_max_T);
-                }
-                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_qkv, m->lora[l].B_in_qkv, pf_gdn_qkv, N_tot, conv_dim, H, conv_dim, 0, stream);
-
-                if (async_nf4) {
+                    m->be->gemm_ex(false, true, N_tot, conv_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_wait(1, stream);
-                    m->be->linear_fwd(pf_u, m->q_dequant_buf[1], pf_gdn_z, N_tot, val_dim, H, stream);
+                    m->be->gemm_ex(false, true, N_tot, val_dim, H, pf_u, H, m->q_dequant_buf[1], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->nf4_prefetch(1, w.q_out_proj, stream);
+                    m->be->gemm_ex(false, true, N_tot, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                } else if (m->is_qlora) {
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_qkv, stream);
+                    m->be->gemm_ex(false, true, N_tot, conv_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_gdn_in_all, in_all_dim, stream, 1.0f, 0.0f);
+                    launch_llm_nf4_dequant(m->q_dequant_buf[0], w.q_in_z, stream);
+                    m->be->gemm_ex(false, true, N_tot, val_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
+                    m->be->gemm_ex(false, true, N_tot, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_z, w.q_in_z, pf_gdn_z, N_tot, val_dim, H, stream, &w.fp8_in_z, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N_tot, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T);
                 }
-                if (do_lora) lora_fwd_gen(pf_u, m->lora[l].A_in_z, m->lora[l].B_in_z, pf_gdn_z, N_tot, val_dim, H, val_dim, 0, stream);
-
-                m->be->linear_fwd(pf_u, w.w_in_ba, pf_gdn_ba, N_tot, 2 * nv, H, stream);
+                if (do_lora) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N_tot, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
-                    pf_gdn_conv_out, conv_layer, pf_gdn_qkv, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim);
-                launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_gdn_ba, w.gdn_A_log, w.gdn_dt_bias,
-                    d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream);
-                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256, 0, stream>>>(
-                    pf_gdn_o, pf_gdn_o, pf_gdn_z, w.gdn_norm, N_tot, nv, dv, c.rms_norm_eps);
+                    pf_gdn_conv_out, conv_layer, pf_gdn_in_all, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim, in_all_dim);
+                if (use_chunk_pf) {
+                    launch_llm_gdn_chunk_fwd(m->be, pf_gdn_sc, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        nullptr, 1, T_chunks, nk, nv, dk, dv, false, S_layer, stream, in_all_dim);
+                    llm_gdn_rmsnorm_gated_fwd_from_chunk_kernel<<<(T_chunks * nv + 7) / 8, 256, 0, stream>>>(
+                        pf_gdn_o, nullptr, pf_gdn_sc.O, pf_z_ptr, w.gdn_norm, 1, T_chunks, T_chunks, nv, dv, c.rms_norm_eps, in_all_dim);
+                    if (T_rem > 0) {
+                        launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                            d_tail_span, d_tail_span + 1, 1, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                        llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(T_rem * nv + 7) / 8, 256, 0, stream>>>(
+                            pf_gdn_o + (size_t)T_chunks * val_dim, pf_gdn_o + (size_t)T_chunks * val_dim,
+                            pf_z_ptr + (size_t)T_chunks * in_all_dim, w.gdn_norm, T_rem, nv, dv, c.rms_norm_eps, in_all_dim);
+                    }
+                } else {
+                    launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                    llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256, 0, stream>>>(
+                        pf_gdn_o, pf_gdn_o, pf_z_ptr, w.gdn_norm, N_tot, nv, dv, c.rms_norm_eps, in_all_dim);
+                }
 
                 if (async_nf4) {
                     m->nf4_wait(1, stream);
@@ -1898,7 +1941,7 @@ struct LLMGenerator {
                 for (int b = 0; b < B; b++) {
                     if (!ep_done[b] && kv_synced[b] == 0 && !traj_toks[b].empty()) {
                         for (int li = 0; li < num_lin_layers; li++) {
-                            LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache + ((size_t)li * max_B + b) * s_per, 0, s_per * sizeof(float), gen_stream));
+                            LLM_CUDA_CHECK(cudaMemsetAsync(gdn_S_cache + ((size_t)li * max_B + b) * s_per, 0, s_per * sizeof(llm_gdn_state_t), gen_stream));
                             LLM_CUDA_CHECK(cudaMemsetAsync(gdn_conv_cache + ((size_t)li * max_B + b) * c_per, 0, c_per * sizeof(llm_t), gen_stream));
                         }
                     }
@@ -2174,6 +2217,7 @@ struct LLMGenerator {
         if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
         if (mt_decode_graph) { cudaGraphExecDestroy(mt_decode_graph); mt_decode_graph = nullptr; }
         if (gen_stream) { cudaStreamDestroy(gen_stream); gen_stream = nullptr; }
+        pf_gdn_sc.free_all();
         alloc.free_all();
     }
 };

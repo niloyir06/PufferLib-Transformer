@@ -1545,6 +1545,419 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
     }
 }
 
+// High-Occupancy 2-Warp Split-D FlashAttention-2 Backward (dK, dV) for D_PAD=256 (Qwen3.5!):
+// Eliminates 100% of register spills (128 acc regs/warp vs 256), splits S^T/dP^T across warps,
+// and doubles cooperative HBM load parallelism with the exact same ~36 KB SMEM!
+__global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
+        __nv_bfloat16* __restrict__ dK,
+        __nv_bfloat16* __restrict__ dV,
+        const __nv_bfloat16* __restrict__ Q,
+        const __nv_bfloat16* __restrict__ K,
+        const __nv_bfloat16* __restrict__ V,
+        const __nv_bfloat16* __restrict__ do_flat,
+        const float* __restrict__ lse,
+        const float* __restrict__ D_in,
+        const int* __restrict__ doc_ids,
+        int B, int nh, int nkv, int T, int d, float scale) {
+    constexpr int D_PAD = 256;
+    constexpr int NK = D_PAD / 16;    // 16
+    constexpr int HALF_COLS = 16;     // 128 cols / 8 per warp!
+    constexpr int S_LD = D_PAD + 8;   // 264
+    float scale_log2 = scale * LLM_LOG2E;
+
+    __shared__ __nv_bfloat16 s_Q[16 * S_LD];
+    __shared__ __nv_bfloat16 s_dO[16 * S_LD];
+    __shared__ __nv_bfloat16 s_Kown[16 * S_LD];
+    __shared__ __nv_bfloat16 s_Vown[16 * S_LD];
+    __shared__ float s_st[32 * 8];
+    __shared__ float s_dpt[32 * 8];
+    __shared__ float s_lse[16];
+    __shared__ float s_D[16];
+    __shared__ int s_doc[16];
+
+    int n_tiles = (T + 15) >> 4;
+    int kv_tile = blockIdx.x % n_tiles;
+    int bkv = blockIdx.x / n_tiles;
+    int b = bkv / nkv;
+    int kvh = bkv % nkv;
+    int group = nh / nkv;
+    int q_dim = nh * d;
+
+    int tid = threadIdx.x; // 0..63
+    int warp = tid >> 5;   // 0 or 1
+    int lane = tid & 31;
+    int r0 = lane >> 2;
+    int r8 = r0 + 8;
+    int c0 = (lane & 3) << 1;
+
+    int k_start = kv_tile * 16;
+    const __nv_bfloat16* K_bh = K + (long)bkv * T * d;
+    const __nv_bfloat16* V_bh = V + (long)bkv * T * d;
+
+    constexpr int PAIRS_PER_TILE = 16 * (D_PAD / 2); // 2048
+    #pragma unroll
+    for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
+        int kr = idx >> 7;
+        int kc = (idx & 127) << 1;
+        *(unsigned*)&s_Kown[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
+        *(unsigned*)&s_Vown[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
+    }
+    __syncthreads();
+
+    int k0 = k_start + r0;
+    int k8 = k_start + r8;
+    const int* doc_b = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dk0 = (k0 < T) ? (doc_b ? doc_b[k0] : 0) : -1;
+    int dk8 = (k8 < T) ? (doc_b ? doc_b[k8] : 0) : -1;
+
+    float dk_acc[HALF_COLS][4], dv_acc[HALF_COLS][4];
+    #pragma unroll
+    for (int nc = 0; nc < HALF_COLS; nc++) {
+        dk_acc[nc][0] = dk_acc[nc][1] = dk_acc[nc][2] = dk_acc[nc][3] = 0.0f;
+        dv_acc[nc][0] = dv_acc[nc][1] = dv_acc[nc][2] = dv_acc[nc][3] = 0.0f;
+    }
+
+    int col_base = warp * 128;
+    for (int g = 0; g < group; g++) {
+        int h = kvh * group + g;
+        int bh = b * nh + h;
+        const __nv_bfloat16* Q_bh = Q + (long)bh * T * d;
+        const __nv_bfloat16* dO_bh = do_flat + (long)b * T * q_dim + (long)h * d;
+        const float* lse_bh = lse + (long)bh * T;
+        const float* D_bh = D_in + (long)bh * T;
+
+        for (int i = kv_tile; i < n_tiles; i++) {
+            int q_start = i * 16;
+            #pragma unroll
+            for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
+                int qr = idx >> 7;
+                int qc = (idx & 127) << 1;
+                *(unsigned*)&s_Q[qr * S_LD + qc] = llm_fa_ld_b2_safe(Q_bh, d, q_start + qr, qc, T, d);
+                *(unsigned*)&s_dO[qr * S_LD + qc] = llm_fa_ld_b2_safe(dO_bh, q_dim, q_start + qr, qc, T, d);
+            }
+            if (tid < 16) {
+                int qi = q_start + tid;
+                s_lse[tid] = (qi < T) ? lse_bh[qi] : 0.0f;
+                s_D[tid] = (qi < T) ? D_bh[qi] : 0.0f;
+                s_doc[tid] = (qi < T) ? (doc_b ? doc_b[qi] : 0) : -1;
+            }
+            __syncthreads();
+
+            float st0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float st1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float dpt0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float dpt1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            if (warp == 0) {
+                #pragma unroll
+                for (int ks = 0; ks < NK; ks++) {
+                    int ko = ks * 16;
+                    unsigned ka0 = *(const unsigned*)&s_Kown[r0 * S_LD + ko + c0];
+                    unsigned ka1 = *(const unsigned*)&s_Kown[r8 * S_LD + ko + c0];
+                    unsigned ka2 = *(const unsigned*)&s_Kown[r0 * S_LD + ko + c0 + 8];
+                    unsigned ka3 = *(const unsigned*)&s_Kown[r8 * S_LD + ko + c0 + 8];
+                    unsigned qb0_0 = *(const unsigned*)&s_Q[r0 * S_LD + ko + c0];
+                    unsigned qb1_0 = *(const unsigned*)&s_Q[r0 * S_LD + ko + c0 + 8];
+                    unsigned qb0_1 = *(const unsigned*)&s_Q[r8 * S_LD + ko + c0];
+                    unsigned qb1_1 = *(const unsigned*)&s_Q[r8 * S_LD + ko + c0 + 8];
+                    llm_fa_mma16x8(st0[0], st0[1], st0[2], st0[3], ka0, ka1, ka2, ka3, qb0_0, qb1_0);
+                    llm_fa_mma16x8(st1[0], st1[1], st1[2], st1[3], ka0, ka1, ka2, ka3, qb0_1, qb1_1);
+                }
+                s_st[lane * 8 + 0] = st0[0]; s_st[lane * 8 + 1] = st0[1];
+                s_st[lane * 8 + 2] = st0[2]; s_st[lane * 8 + 3] = st0[3];
+                s_st[lane * 8 + 4] = st1[0]; s_st[lane * 8 + 5] = st1[1];
+                s_st[lane * 8 + 6] = st1[2]; s_st[lane * 8 + 7] = st1[3];
+            } else {
+                #pragma unroll
+                for (int ks = 0; ks < NK; ks++) {
+                    int ko = ks * 16;
+                    unsigned va0 = *(const unsigned*)&s_Vown[r0 * S_LD + ko + c0];
+                    unsigned va1 = *(const unsigned*)&s_Vown[r8 * S_LD + ko + c0];
+                    unsigned va2 = *(const unsigned*)&s_Vown[r0 * S_LD + ko + c0 + 8];
+                    unsigned va3 = *(const unsigned*)&s_Vown[r8 * S_LD + ko + c0 + 8];
+                    unsigned ob0_0 = *(const unsigned*)&s_dO[r0 * S_LD + ko + c0];
+                    unsigned ob1_0 = *(const unsigned*)&s_dO[r0 * S_LD + ko + c0 + 8];
+                    unsigned ob0_1 = *(const unsigned*)&s_dO[r8 * S_LD + ko + c0];
+                    unsigned ob1_1 = *(const unsigned*)&s_dO[r8 * S_LD + ko + c0 + 8];
+                    llm_fa_mma16x8(dpt0[0], dpt0[1], dpt0[2], dpt0[3], va0, va1, va2, va3, ob0_0, ob1_0);
+                    llm_fa_mma16x8(dpt1[0], dpt1[1], dpt1[2], dpt1[3], va0, va1, va2, va3, ob0_1, ob1_1);
+                }
+                s_dpt[lane * 8 + 0] = dpt0[0]; s_dpt[lane * 8 + 1] = dpt0[1];
+                s_dpt[lane * 8 + 2] = dpt0[2]; s_dpt[lane * 8 + 3] = dpt0[3];
+                s_dpt[lane * 8 + 4] = dpt1[0]; s_dpt[lane * 8 + 5] = dpt1[1];
+                s_dpt[lane * 8 + 6] = dpt1[2]; s_dpt[lane * 8 + 7] = dpt1[3];
+            }
+            __syncthreads();
+
+            if (warp == 0) {
+                dpt0[0] = s_dpt[lane * 8 + 0]; dpt0[1] = s_dpt[lane * 8 + 1];
+                dpt0[2] = s_dpt[lane * 8 + 2]; dpt0[3] = s_dpt[lane * 8 + 3];
+                dpt1[0] = s_dpt[lane * 8 + 4]; dpt1[1] = s_dpt[lane * 8 + 5];
+                dpt1[2] = s_dpt[lane * 8 + 6]; dpt1[3] = s_dpt[lane * 8 + 7];
+            } else {
+                st0[0] = s_st[lane * 8 + 0]; st0[1] = s_st[lane * 8 + 1];
+                st0[2] = s_st[lane * 8 + 2]; st0[3] = s_st[lane * 8 + 3];
+                st1[0] = s_st[lane * 8 + 4]; st1[1] = s_st[lane * 8 + 5];
+                st1[2] = s_st[lane * 8 + 6]; st1[3] = s_st[lane * 8 + 7];
+            }
+
+            int qc0 = q_start + c0, qc1 = qc0 + 1, qc8 = qc0 + 8, qc9 = qc0 + 9;
+            float lc0 = s_lse[c0], lc1 = s_lse[c0 + 1], lc8 = s_lse[c0 + 8], lc9 = s_lse[c0 + 9];
+            float dc0 = s_D[c0],   dc1 = s_D[c0 + 1],   dc8 = s_D[c0 + 8],   dc9 = s_D[c0 + 9];
+            int dqc0 = s_doc[c0], dqc1 = s_doc[c0 + 1], dqc8 = s_doc[c0 + 8], dqc9 = s_doc[c0 + 9];
+
+            bool ok00 = (k0 <= qc0) && (dk0 >= 0) && (dqc0 == dk0);
+            bool ok01 = (k0 <= qc1) && (dk0 >= 0) && (dqc1 == dk0);
+            bool ok10 = (k0 <= qc8) && (dk0 >= 0) && (dqc8 == dk0);
+            bool ok11 = (k0 <= qc9) && (dk0 >= 0) && (dqc9 == dk0);
+            bool ok02 = (k8 <= qc0) && (dk8 >= 0) && (dqc0 == dk8);
+            bool ok03 = (k8 <= qc1) && (dk8 >= 0) && (dqc1 == dk8);
+            bool ok12 = (k8 <= qc8) && (dk8 >= 0) && (dqc8 == dk8);
+            bool ok13 = (k8 <= qc9) && (dk8 >= 0) && (dqc9 == dk8);
+
+            float pt0[4], pt1[4], dst0[4], dst1[4];
+            pt0[0] = ok00 ? exp2f(st0[0] * scale_log2 - lc0) : 0.0f;
+            pt0[1] = ok01 ? exp2f(st0[1] * scale_log2 - lc1) : 0.0f;
+            pt1[0] = ok10 ? exp2f(st1[0] * scale_log2 - lc8) : 0.0f;
+            pt1[1] = ok11 ? exp2f(st1[1] * scale_log2 - lc9) : 0.0f;
+            pt0[2] = ok02 ? exp2f(st0[2] * scale_log2 - lc0) : 0.0f;
+            pt0[3] = ok03 ? exp2f(st0[3] * scale_log2 - lc1) : 0.0f;
+            pt1[2] = ok12 ? exp2f(st1[2] * scale_log2 - lc8) : 0.0f;
+            pt1[3] = ok13 ? exp2f(st1[3] * scale_log2 - lc9) : 0.0f;
+
+            dst0[0] = ok00 ? scale * pt0[0] * (dpt0[0] - dc0) : 0.0f;
+            dst0[1] = ok01 ? scale * pt0[1] * (dpt0[1] - dc1) : 0.0f;
+            dst1[0] = ok10 ? scale * pt1[0] * (dpt1[0] - dc8) : 0.0f;
+            dst1[1] = ok11 ? scale * pt1[1] * (dpt1[1] - dc9) : 0.0f;
+            dst0[2] = ok02 ? scale * pt0[2] * (dpt0[2] - dc0) : 0.0f;
+            dst0[3] = ok03 ? scale * pt0[3] * (dpt0[3] - dc1) : 0.0f;
+            dst1[2] = ok12 ? scale * pt1[2] * (dpt1[2] - dc8) : 0.0f;
+            dst1[3] = ok13 ? scale * pt1[3] * (dpt1[3] - dc9) : 0.0f;
+
+            unsigned ptA[4], dstA[4];
+            llm_fa_frags_to_A(ptA, pt0, pt1);
+            llm_fa_frags_to_A(dstA, dst0, dst1);
+            #pragma unroll
+            for (int nc = 0; nc < HALF_COLS; nc++) {
+                int ncol = col_base + nc * 8 + r0;
+                unsigned dob0 = llm_fa_pack_b2(s_dO[c0 * S_LD + ncol], s_dO[(c0 + 1) * S_LD + ncol]);
+                unsigned dob1 = llm_fa_pack_b2(s_dO[(c0 + 8) * S_LD + ncol], s_dO[(c0 + 9) * S_LD + ncol]);
+                llm_fa_mma16x8(dv_acc[nc][0], dv_acc[nc][1], dv_acc[nc][2], dv_acc[nc][3],
+                    ptA[0], ptA[1], ptA[2], ptA[3], dob0, dob1);
+
+                unsigned qb0 = llm_fa_pack_b2(s_Q[c0 * S_LD + ncol], s_Q[(c0 + 1) * S_LD + ncol]);
+                unsigned qb1 = llm_fa_pack_b2(s_Q[(c0 + 8) * S_LD + ncol], s_Q[(c0 + 9) * S_LD + ncol]);
+                llm_fa_mma16x8(dk_acc[nc][0], dk_acc[nc][1], dk_acc[nc][2], dk_acc[nc][3],
+                    dstA[0], dstA[1], dstA[2], dstA[3], qb0, qb1);
+            }
+            __syncthreads();
+        }
+    }
+
+    __nv_bfloat16* dK_bh = dK + (long)bkv * T * d;
+    __nv_bfloat16* dV_bh = dV + (long)bkv * T * d;
+    #pragma unroll
+    for (int nc = 0; nc < HALF_COLS; nc++) {
+        int col = col_base + nc * 8 + c0;
+        llm_fa_st_f2_safe(dK_bh, d, k0, col, T, d, dk_acc[nc][0], dk_acc[nc][1]);
+        llm_fa_st_f2_safe(dK_bh, d, k8, col, T, d, dk_acc[nc][2], dk_acc[nc][3]);
+        llm_fa_st_f2_safe(dV_bh, d, k0, col, T, d, dv_acc[nc][0], dv_acc[nc][1]);
+        llm_fa_st_f2_safe(dV_bh, d, k8, col, T, d, dv_acc[nc][2], dv_acc[nc][3]);
+    }
+}
+
+// High-Occupancy 2-Warp Split-D FlashAttention-2 Backward (dQ) for D_PAD=256 (Qwen3.5!)
+__global__ void __launch_bounds__(64) llm_flash_attn_bwd_dq_d256_kernel(
+        __nv_bfloat16* __restrict__ dQ,
+        const __nv_bfloat16* __restrict__ Q,
+        const __nv_bfloat16* __restrict__ K,
+        const __nv_bfloat16* __restrict__ V,
+        const __nv_bfloat16* __restrict__ do_flat,
+        const float* __restrict__ lse,
+        const float* __restrict__ D_in,
+        const int* __restrict__ doc_ids,
+        int B, int nh, int nkv, int T, int d, float scale) {
+    constexpr int D_PAD = 256;
+    constexpr int NK = D_PAD / 16;
+    constexpr int HALF_COLS = 16;
+    constexpr int S_LD = D_PAD + 8;
+    float scale_log2 = scale * LLM_LOG2E;
+
+    __shared__ __nv_bfloat16 s_K[16 * S_LD];
+    __shared__ __nv_bfloat16 s_V[16 * S_LD];
+    __shared__ __nv_bfloat16 s_Qown[16 * S_LD];
+    __shared__ __nv_bfloat16 s_dOown[16 * S_LD];
+    __shared__ float s_s[32 * 8];
+    __shared__ float s_dp[32 * 8];
+    __shared__ int s_doc[16];
+
+    int n_tiles = (T + 15) >> 4;
+    int q_tile = blockIdx.x % n_tiles;
+    int bh = blockIdx.x / n_tiles;
+    int b = bh / nh;
+    int h = bh % nh;
+    int group = nh / nkv;
+    int bkv = b * nkv + (h / group);
+    int q_dim = nh * d;
+
+    int tid = threadIdx.x; // 0..63
+    int warp = tid >> 5;   // 0 or 1
+    int lane = tid & 31;
+    int r0 = lane >> 2;
+    int r8 = r0 + 8;
+    int c0 = (lane & 3) << 1;
+
+    int q_start = q_tile * 16;
+    const __nv_bfloat16* Q_bh = Q + (long)bh * T * d;
+    const __nv_bfloat16* K_bh = K + (long)bkv * T * d;
+    const __nv_bfloat16* V_bh = V + (long)bkv * T * d;
+    const __nv_bfloat16* dO_bh = do_flat + (long)b * T * q_dim + (long)h * d;
+    const float* lse_bh = lse + (long)bh * T;
+    const float* D_bh = D_in + (long)bh * T;
+
+    constexpr int PAIRS_PER_TILE = 16 * (D_PAD / 2);
+    #pragma unroll
+    for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
+        int qr = idx >> 7;
+        int qc = (idx & 127) << 1;
+        *(unsigned*)&s_Qown[qr * S_LD + qc] = llm_fa_ld_b2_safe(Q_bh, d, q_start + qr, qc, T, d);
+        *(unsigned*)&s_dOown[qr * S_LD + qc] = llm_fa_ld_b2_safe(dO_bh, q_dim, q_start + qr, qc, T, d);
+    }
+    __syncthreads();
+
+    int q0 = q_start + r0;
+    int q8 = q_start + r8;
+    const int* doc_b = doc_ids ? (doc_ids + (long)b * T) : nullptr;
+    int dq0 = (q0 < T) ? (doc_b ? doc_b[q0] : 0) : -1;
+    int dq8 = (q8 < T) ? (doc_b ? doc_b[q8] : 0) : -1;
+    float lse0 = (q0 < T) ? lse_bh[q0] : 0.0f;
+    float lse8 = (q8 < T) ? lse_bh[q8] : 0.0f;
+    float D0 = (q0 < T) ? D_bh[q0] : 0.0f;
+    float D8 = (q8 < T) ? D_bh[q8] : 0.0f;
+
+    float dq_acc[HALF_COLS][4];
+    #pragma unroll
+    for (int nc = 0; nc < HALF_COLS; nc++) {
+        dq_acc[nc][0] = dq_acc[nc][1] = dq_acc[nc][2] = dq_acc[nc][3] = 0.0f;
+    }
+
+    int col_base = warp * 128;
+    for (int j = 0; j <= q_tile; j++) {
+        int k_start = j * 16;
+        #pragma unroll
+        for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
+            int kr = idx >> 7;
+            int kc = (idx & 127) << 1;
+            *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
+            *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
+        }
+        if (tid < 16) {
+            int ki = k_start + tid;
+            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
+        }
+        __syncthreads();
+
+        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dp0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dp1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        if (warp == 0) {
+            #pragma unroll
+            for (int ks = 0; ks < NK; ks++) {
+                int ko = ks * 16;
+                unsigned qa0 = *(const unsigned*)&s_Qown[r0 * S_LD + ko + c0];
+                unsigned qa1 = *(const unsigned*)&s_Qown[r8 * S_LD + ko + c0];
+                unsigned qa2 = *(const unsigned*)&s_Qown[r0 * S_LD + ko + c0 + 8];
+                unsigned qa3 = *(const unsigned*)&s_Qown[r8 * S_LD + ko + c0 + 8];
+                unsigned kb0_0 = *(const unsigned*)&s_K[r0 * S_LD + ko + c0];
+                unsigned kb1_0 = *(const unsigned*)&s_K[r0 * S_LD + ko + c0 + 8];
+                unsigned kb0_1 = *(const unsigned*)&s_K[r8 * S_LD + ko + c0];
+                unsigned kb1_1 = *(const unsigned*)&s_K[r8 * S_LD + ko + c0 + 8];
+                llm_fa_mma16x8(s0[0], s0[1], s0[2], s0[3], qa0, qa1, qa2, qa3, kb0_0, kb1_0);
+                llm_fa_mma16x8(s1[0], s1[1], s1[2], s1[3], qa0, qa1, qa2, qa3, kb0_1, kb1_1);
+            }
+            s_s[lane * 8 + 0] = s0[0]; s_s[lane * 8 + 1] = s0[1];
+            s_s[lane * 8 + 2] = s0[2]; s_s[lane * 8 + 3] = s0[3];
+            s_s[lane * 8 + 4] = s1[0]; s_s[lane * 8 + 5] = s1[1];
+            s_s[lane * 8 + 6] = s1[2]; s_s[lane * 8 + 7] = s1[3];
+        } else {
+            #pragma unroll
+            for (int ks = 0; ks < NK; ks++) {
+                int ko = ks * 16;
+                unsigned oa0 = *(const unsigned*)&s_dOown[r0 * S_LD + ko + c0];
+                unsigned oa1 = *(const unsigned*)&s_dOown[r8 * S_LD + ko + c0];
+                unsigned oa2 = *(const unsigned*)&s_dOown[r0 * S_LD + ko + c0 + 8];
+                unsigned oa3 = *(const unsigned*)&s_dOown[r8 * S_LD + ko + c0 + 8];
+                unsigned vb0_0 = *(const unsigned*)&s_V[r0 * S_LD + ko + c0];
+                unsigned vb1_0 = *(const unsigned*)&s_V[r0 * S_LD + ko + c0 + 8];
+                unsigned vb0_1 = *(const unsigned*)&s_V[r8 * S_LD + ko + c0];
+                unsigned vb1_1 = *(const unsigned*)&s_V[r8 * S_LD + ko + c0 + 8];
+                llm_fa_mma16x8(dp0[0], dp0[1], dp0[2], dp0[3], oa0, oa1, oa2, oa3, vb0_0, vb1_0);
+                llm_fa_mma16x8(dp1[0], dp1[1], dp1[2], dp1[3], oa0, oa1, oa2, oa3, vb0_1, vb1_1);
+            }
+            s_dp[lane * 8 + 0] = dp0[0]; s_dp[lane * 8 + 1] = dp0[1];
+            s_dp[lane * 8 + 2] = dp0[2]; s_dp[lane * 8 + 3] = dp0[3];
+            s_dp[lane * 8 + 4] = dp1[0]; s_dp[lane * 8 + 5] = dp1[1];
+            s_dp[lane * 8 + 6] = dp1[2]; s_dp[lane * 8 + 7] = dp1[3];
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            dp0[0] = s_dp[lane * 8 + 0]; dp0[1] = s_dp[lane * 8 + 1];
+            dp0[2] = s_dp[lane * 8 + 2]; dp0[3] = s_dp[lane * 8 + 3];
+            dp1[0] = s_dp[lane * 8 + 4]; dp1[1] = s_dp[lane * 8 + 5];
+            dp1[2] = s_dp[lane * 8 + 6]; dp1[3] = s_dp[lane * 8 + 7];
+        } else {
+            s0[0] = s_s[lane * 8 + 0]; s0[1] = s_s[lane * 8 + 1];
+            s0[2] = s_s[lane * 8 + 2]; s0[3] = s_s[lane * 8 + 3];
+            s1[0] = s_s[lane * 8 + 4]; s1[1] = s_s[lane * 8 + 5];
+            s1[2] = s_s[lane * 8 + 6]; s1[3] = s_s[lane * 8 + 7];
+        }
+
+        int kc0 = k_start + c0, kc1 = kc0 + 1, kc8 = kc0 + 8, kc9 = kc0 + 9;
+        int dk0 = s_doc[c0], dk1 = s_doc[c0 + 1], dk8 = s_doc[c0 + 8], dk9 = s_doc[c0 + 9];
+        bool ok00 = (kc0 <= q0) && (dq0 >= 0) && (dk0 == dq0);
+        bool ok01 = (kc1 <= q0) && (dq0 >= 0) && (dk1 == dq0);
+        bool ok10 = (kc8 <= q0) && (dq0 >= 0) && (dk8 == dq0);
+        bool ok11 = (kc9 <= q0) && (dq0 >= 0) && (dk9 == dq0);
+        bool ok02 = (kc0 <= q8) && (dq8 >= 0) && (dk0 == dq8);
+        bool ok03 = (kc1 <= q8) && (dq8 >= 0) && (dk1 == dq8);
+        bool ok12 = (kc8 <= q8) && (dq8 >= 0) && (dk8 == dq8);
+        bool ok13 = (kc9 <= q8) && (dq8 >= 0) && (dk9 == dq8);
+
+        float ds0[4], ds1[4];
+        ds0[0] = ok00 ? scale * exp2f(s0[0] * scale_log2 - lse0) * (dp0[0] - D0) : 0.0f;
+        ds0[1] = ok01 ? scale * exp2f(s0[1] * scale_log2 - lse0) * (dp0[1] - D0) : 0.0f;
+        ds1[0] = ok10 ? scale * exp2f(s1[0] * scale_log2 - lse0) * (dp1[0] - D0) : 0.0f;
+        ds1[1] = ok11 ? scale * exp2f(s1[1] * scale_log2 - lse0) * (dp1[1] - D0) : 0.0f;
+        ds0[2] = ok02 ? scale * exp2f(s0[2] * scale_log2 - lse8) * (dp0[2] - D8) : 0.0f;
+        ds0[3] = ok03 ? scale * exp2f(s0[3] * scale_log2 - lse8) * (dp0[3] - D8) : 0.0f;
+        ds1[2] = ok12 ? scale * exp2f(s1[2] * scale_log2 - lse8) * (dp1[2] - D8) : 0.0f;
+        ds1[3] = ok13 ? scale * exp2f(s1[3] * scale_log2 - lse8) * (dp1[3] - D8) : 0.0f;
+
+        unsigned dsA[4];
+        llm_fa_frags_to_A(dsA, ds0, ds1);
+        #pragma unroll
+        for (int nc = 0; nc < HALF_COLS; nc++) {
+            int ncol = col_base + nc * 8 + r0;
+            unsigned kb0 = llm_fa_pack_b2(s_K[c0 * S_LD + ncol], s_K[(c0 + 1) * S_LD + ncol]);
+            unsigned kb1 = llm_fa_pack_b2(s_K[(c0 + 8) * S_LD + ncol], s_K[(c0 + 9) * S_LD + ncol]);
+            llm_fa_mma16x8(dq_acc[nc][0], dq_acc[nc][1], dq_acc[nc][2], dq_acc[nc][3],
+                dsA[0], dsA[1], dsA[2], dsA[3], kb0, kb1);
+        }
+        __syncthreads();
+    }
+
+    __nv_bfloat16* dQ_bh = dQ + (long)bh * T * d;
+    #pragma unroll
+    for (int nc = 0; nc < HALF_COLS; nc++) {
+        int col = col_base + nc * 8 + c0;
+        llm_fa_st_f2_safe(dQ_bh, d, q0, col, T, d, dq_acc[nc][0], dq_acc[nc][1]);
+        llm_fa_st_f2_safe(dQ_bh, d, q8, col, T, d, dq_acc[nc][2], dq_acc[nc][3]);
+    }
+}
+
 static inline void launch_llm_flash_fwd(
         __nv_bfloat16* o_flat, float* lse, const __nv_bfloat16* Q,
         const __nv_bfloat16* K, const __nv_bfloat16* V, const int* doc_ids,
@@ -1589,10 +2002,10 @@ static inline void launch_llm_flash_bwd(
         llm_flash_attn_bwd_dq_kernel<128, 2><<<B * nh * n_groups, 64, 0, stream>>>(
             dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
     } else {
-        // WARPS=1 for D_PAD=256 keeps smem=33.8KB (fits default 48KB smem, 0 spills!)
-        llm_flash_attn_bwd_dkv_kernel<256, 1><<<B * nkv * n_tiles, 32, 0, stream>>>(
+        // 2-Warp Split-D for D_PAD=256: 0 spills, 2x load parallelism, 36 KB smem!
+        llm_flash_attn_bwd_dkv_d256_kernel<<<B * nkv * n_tiles, 64, 0, stream>>>(
             dK, dV, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
-        llm_flash_attn_bwd_dq_kernel<256, 1><<<B * nh * n_tiles, 32, 0, stream>>>(
+        llm_flash_attn_bwd_dq_d256_kernel<<<B * nh * n_tiles, 64, 0, stream>>>(
             dQ, Q, K, V, do_flat, lse, bwd_D, doc_ids, B, nh, nkv, T, d, scale);
     }
 }

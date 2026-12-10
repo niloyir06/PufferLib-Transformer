@@ -151,6 +151,7 @@ struct LLMModelConfig {
     int lin_key_dim() const { return lin_num_k_heads * lin_head_k_dim; }
     int lin_val_dim() const { return lin_num_v_heads * lin_head_v_dim; }
     int lin_conv_dim() const { return 2 * lin_key_dim() + lin_val_dim(); }
+    int lin_in_all_dim() const { return lin_conv_dim() + lin_val_dim() + 2 * lin_num_v_heads; }
     int lin_v_per_k() const { return (lin_num_k_heads > 0) ? (lin_num_v_heads / lin_num_k_heads) : 1; }
     bool needs_v3() const {
         return norm_add_one != 0 || has_attn_gate != 0 || full_attn_interval > 0 ||
