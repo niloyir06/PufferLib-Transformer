@@ -1,0 +1,40 @@
+{
+ "levels": [],
+ "copied_from_bin": 255,
+ "step_mult": 1.0,
+ "args": {
+  "out": "rl/levels/qwen35/diag_8skills.bin",
+  "sources": [],
+  "mechanics": [],
+  "n": 1000,
+  "hard": false,
+  "hard_mechanics": [],
+  "n_hard": 0,
+  "loophole": "mix",
+  "seed": 1000000000,
+  "step_mult": 1.0,
+  "exclude": "levels/dungeon",
+  "exclude_bin": [],
+  "from_bin": [
+   "rl/levels/qwen35/diag_s0_m0.bin",
+   "rl/levels/qwen35/diag_s1_m1.bin",
+   "rl/levels/qwen35/diag_s2_m2p2.bin",
+   "rl/levels/qwen35/diag_s3_m3dark.bin",
+   "rl/levels/qwen35/diag_s4_m4trap.bin",
+   "rl/levels/qwen35/diag_s5_slime.bin",
+   "rl/levels/qwen35/diag_s6_troll.bin",
+   "rl/levels/qwen35/diag_s7_wraith.bin"
+  ],
+  "keep": 0,
+  "monster": null,
+  "dark": null,
+  "double": false,
+  "no_distractors": false,
+  "max_solution": null,
+  "fair": false,
+  "route_traps": false,
+  "boulder_pushes": null,
+  "drill": 0,
+  "workers": 11
+ }
+}

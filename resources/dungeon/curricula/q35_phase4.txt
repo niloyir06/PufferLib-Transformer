@@ -1,0 +1,2 @@
+# Phase 4: Full-horizon hard consolidation & long-context polish (t=0 ONLY, --start-back=0, T=6144)
+stage triples/hard=0.40 fours/hard=0.40 all=0.20 learn

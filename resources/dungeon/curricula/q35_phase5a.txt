@@ -1,0 +1,2 @@
+# Phase 5A: Dense single-step unlock for M3 crafting (dark rooms, trolls, wraiths) + 2-push boulders + retention
+stage M3/easy=0.22 drill4=0.22 drill5=0.22 drill6=0.18 has:M3/hard=0.06 all=0.10 learn

@@ -1,0 +1,3 @@
+# Phase 6B: Full-episode M2/M6/wraith mastery (Stage 1: fixed weights so all 5 buckets get steady reps), then all-6 consolidation (Stage 2: learn)
+stage M2/easy=0.30 drill6=0.18 M6/easy=0.25 drill4=0.15 drill1/hard=0.12 solve=0.75 min=4k max=14k win=64
+stage singles/easy=0.35 pairs/easy=0.20 drill1/hard=0.10 triples/hard=0.20 fours/hard=0.15 learn

@@ -1,0 +1,2 @@
+# Phase 7: Fixed-weight (no `learn`) full-episode polish targeting remaining check & ladder gaps (M2, M4, M3 + retention)
+stage M2/easy=0.28 drill6=0.10 M4/easy=0.18 drill3/easy=0.08 M3/easy=0.16 M5/easy=0.06 M6/easy=0.06 drill1/hard=0.08

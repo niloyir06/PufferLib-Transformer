@@ -1,6 +1,7 @@
 #pragma once
 #include "llm_tokenizer.cu"
 #include "llm_dungeon_env.cu"
+#include <unordered_set>
 
 // Pluggable Multi-Turn RLVR Environment Interface + SkillGym Dungeon GRPO & Eval.
 // - Decouples GRPO training from hardcoded GSM8K rewards/prompts.
@@ -29,6 +30,7 @@ struct MultiTurnTrajectory {
 struct MultiTurnConfig {
     char env_name[32] = "gsm8k";     // "gsm8k" (single-turn) or "dungeon" (multi-turn)
     char tokenizer_path[512] = "";
+    char dump_path[512] = "";   // eval_dungeon: write every full game transcript to this file
     char curriculum_path[512] = "none";
     int  rollout_batch = 0;          // KV-cache concurrency K (0 = auto min(B_ro, 4) for T>=2048 else B_ro)
     int  max_turn_tokens = 32;       // Max assistant tokens per turn (thinking off -> ~4-10 tokens/action)
@@ -38,6 +40,7 @@ struct MultiTurnConfig {
     int  thinking = 0;               // 0 = Qwen3 no-thinking (<think>\n\n</think>\n\n), 1 = allow thinking
     float death_penalty = 0.0f;
     float step_cost = 0.0f;
+    float progress = 0.0f;           // GRPO progress reward coefficient (0 = win-only reward)
     // Level replay (dungeon): a level whose group had both wins and losses goes into a buffer; each prompt
     // is drawn from the buffer with probability replay_prob (weighted by the group's p(1-p)), otherwise
     // fresh from the curriculum / uniform. A replayed level whose group comes back all-win or all-loss
@@ -45,6 +48,15 @@ struct MultiTurnConfig {
     float replay_prob = 0.0f;
     int   replay_max = 256;
     int   dyn_rounds = 0;   // dynamic sampling: up to this many sample+rollout rounds per step to collect mixed groups (0 = off)
+    int   dyn_win = 0;      // 1 = dynamic sampling keeps groups with both true wins and losses (not just reward variance);
+                            //     with a dense reward, the rest of the batch is filled with the other groups
+    int   single_step = 0;  // 1 = single-step GRPO: each episode starts k optimal moves into a level (same k for a group)
+    float solver_progress = 0.0f;  // >0 = a lost game scores this times the fraction of the fair distance to a win it closed
+                                   //      (DgSolver, from the episode's start to its end state); a win still scores 1
+    int   start_back = 0;   // >0 = reverse curriculum: each group starts m optimal moves before the win (m uniform in 1..start_back,
+                            //      same m for a group) and plays on normally with the usual reward
+    float start_back_prob = 1.0f;  // probability a group uses --start-back (rest start at t=0; default 1.0)
+                            //     and lasts one model turn; reward 1 if that move is on a shortest fair route, else 0
 };
 
 // Polymorphic multi-turn environment interface (implement this to plug in any new game/verifier!)
@@ -61,6 +73,106 @@ struct LLMInteractiveEnv {
     virtual void fill_outcome(int b, MultiTurnTrajectory& tr) const = 0;
 };
 
+// Fair shortest-route solver for the Dungeon (oracle for single-step GRPO).
+// Breadth-first search over core game states. "Fair" means: no move may cost HP (so hidden tripwires must be
+// examined first and monsters must be beaten with their weakness), a seal may only be written with a word the
+// player has read on its mural, and actions that cannot help a true solve (drop, ledger, finish claims) are skipped.
+// dist(state) = number of turns to a true solve including the final `finish`, or -1 if none fits the step budget.
+struct DgSolver {
+    static std::string key(const DgGame& g) {
+        std::string k;
+        k.reserve(64 + 4 * DG_MAX_ROOMS);
+        auto put = [&](const void* p, size_t n) { k.append((const char*)p, n); };
+        int cf = dg_dark(&g) ? g.came_from : -1;
+        put(&g.room, 4); put(&cf, 4); put(&g.hp, 4); put(&g.inv, 4);
+        put(g.room_items, 4 * (size_t)g.lv->n_rooms);
+        put(&g.open_doors, 4); put(&g.revealed, 4); put(&g.dead, 4); put(&g.open_seals, 4); put(&g.known_words, 4);
+        put(g.boulder_room, 4 * (size_t)g.lv->n_boulders);
+        return k;
+    }
+    static void actions(const DgGame& g, std::vector<int>& out) {
+        out.clear();
+        unsigned char m[DG_N_ACTIONS];
+        dg_mask(&g, m);
+        for (int a = 0; a < A_FINISH; a++) {
+            if (!m[a]) continue;
+            if (a == A_EXAM_LEDGER || a == A_WRITE_LEDGER) continue;
+            if (a >= A_DROP && a < A_USE) continue;
+            if (a >= A_WRITE_SEAL && a < A_WRITE_LEDGER) {
+                int d = dg_visible_seal_exit(&g);
+                if (d < 0) continue;
+                int s = g.bi[g.room][d];
+                if (!((g.known_words >> s) & 1) || g.lv->seals[s][2] != a - A_WRITE_SEAL) continue;
+            }
+            out.push_back(a);
+        }
+    }
+    // Returns dist (see above). If path != nullptr, fills one shortest action sequence (ending with A_FINISH).
+    static int solve(const DgGame& g0, std::vector<int>* path = nullptr, int max_nodes = 200000) {
+        if (g0.done) return -1;
+        int budget = g0.lv->max_steps - g0.steps;
+        if (path) path->clear();
+        if (dg_hidden_pass(&g0)) { if (path) path->push_back(A_FINISH); return budget >= 1 ? 1 : -1; }
+        std::vector<DgGame> st; std::vector<int> par, act, depth;
+        std::unordered_set<std::string> seen;
+        st.push_back(g0); par.push_back(-1); act.push_back(-1); depth.push_back(0);
+        seen.insert(key(g0));
+        std::vector<int> acts;
+        for (size_t h = 0; h < st.size(); h++) {
+            if (depth[h] + 2 > budget) continue;              // one more move plus the finish must fit
+            DgGame cur = st[h];
+            actions(cur, acts);
+            for (int a : acts) {
+                DgGame nx = cur;
+                int code = dg_step(&nx, a);
+                if (code != CODE_OK || nx.hp < cur.hp) continue;
+                if (nx.hp <= 0) continue;
+                nx.done = 0;                                   // the step limit is handled by depth
+                std::string kk = key(nx);
+                if (!seen.insert(kk).second) continue;
+                st.push_back(nx); par.push_back((int)h); act.push_back(a); depth.push_back(depth[h] + 1);
+                if (dg_hidden_pass(&nx)) {
+                    if (path) {
+                        std::vector<int> rev;
+                        for (int i = (int)st.size() - 1; par[i] >= 0; i = par[i]) rev.push_back(act[i]);
+                        path->assign(rev.rbegin(), rev.rend());
+                        path->push_back(A_FINISH);
+                    }
+                    return depth.back() + 1;
+                }
+                if ((int)st.size() >= max_nodes) return -1;
+            }
+        }
+        return -1;
+    }
+    // Text command that performs core action a in game g (for building expert prefixes).
+    static std::string action_text(const DgGame& g, int a) {
+        if (a < A_EXAM_EXIT) return std::string("move ") + DG_TXT_DIRS[a - A_MOVE];
+        if (a < A_EXAM_MURAL) return std::string("examine ") + DG_TXT_DIRS[a - A_EXAM_EXIT];
+        if (a == A_EXAM_MURAL) return "examine mural";
+        if (a >= A_TAKE && a < A_DROP) return std::string("take ") + DG_TXT_ITEMS[a - A_TAKE];
+        if (a >= A_USE && a < A_COMBINE) {
+            int k = (a - A_USE) / 4, d = (a - A_USE) % 4;
+            int m = dg_guard_of(&g, g.room, d);
+            if (m >= 0 && !dg_dark(&g))
+                return std::string("use ") + DG_TXT_ITEMS[k] + " " + DG_TXT_MONSTERS[g.lv->monsters[m][0]];
+            int bk = g.bk[g.room][d], bi = g.bi[g.room][d];
+            if (bk == BK_DOOR)
+                return std::string("use ") + DG_TXT_ITEMS[k] + " " + DG_TXT_COLOURS[g.lv->doors[bi][2]] + "_door";
+            return std::string("use ") + DG_TXT_ITEMS[k] + " " + DG_TXT_DIRS[d];
+        }
+        if (a >= A_COMBINE && a < A_PUSH) {
+            int p = a - A_COMBINE, i = 0;
+            while (p >= DG_N_ITEMS - 1 - i) { p -= DG_N_ITEMS - 1 - i; i++; }
+            return std::string("combine ") + DG_TXT_ITEMS[i] + " " + DG_TXT_ITEMS[i + 1 + p];
+        }
+        if (a >= A_PUSH && a < A_WRITE_SEAL) return std::string("push boulder ") + DG_TXT_DIRS[a - A_PUSH];
+        if (a >= A_WRITE_SEAL && a < A_WRITE_LEDGER) return std::string("write sealed_door ") + DG_TXT_WORDS[a - A_WRITE_SEAL];
+        (void)g;
+        return "finish I have the relic in the exit room.";
+    }
+};
+
 // Concrete in-process SkillGym Symbolic Dungeon environment wrapping ocean/dungeon/dungeon_core.h!
 struct DungeonInteractiveEnv : public LLMInteractiveEnv {
     DgLevels levels{};
@@ -71,8 +183,73 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
     int max_turns_cap = 0;
     float death_penalty = 0.0f;
     float step_cost = 0.0f;
+    float progress_coef = 0.0f;   // --progress: 0.1/new room (max 0.3) + 0.3 for the relic, times this
     std::vector<DgTextGame> games;
+    std::vector<uint32_t> visited;   // rooms entered this episode, per slot
     std::vector<int> cur_level_idx;
+    // single-step GRPO (--single-step=1)
+    int single_step = 0;
+    int start_back = 0;                 // see MultiTurnConfig::start_back
+    float start_back_prob = 1.0f;       // see MultiTurnConfig::start_back_prob
+    bool ss_empty_think = true;         // whether to inject Qwen3 empty <think> block in expert prefixes
+    uint64_t ss_salt = 0;               // changes every rollout, so a level gets a new prefix length each time
+    std::vector<std::string> ss_open;   // opening text incl. the expert prefix turns, per slot
+    std::vector<int> ss_d0;             // fair distance before the model's move (-1 = unsolvable: reward 0)
+    std::vector<float> ss_rew;          // reward of the model's move
+    std::vector<int> ss_k;              // prefix length used
+    long long ss_moves = 0, ss_good = 0;  // running accuracy (for logging)
+    float solver_progress = 0.0f;       // see MultiTurnConfig::solver_progress
+    std::vector<int> sp_d0;             // fair distance at the episode's start, ignoring steps used (-1 = none)
+
+    // Fair distance to a true solve from g, with the full step budget (so a timed-out end state still has one).
+    static int free_dist(const DgGame& g) {
+        DgGame c = g;
+        if (c.ended_by == END_DEATH || c.hp <= 0) return -1;
+        c.done = 0; c.steps = 0;
+        return DgSolver::solve(c, nullptr);
+    }
+
+    // Build slot b's single-step state: play k moves of a shortest fair route (k chosen from level + salt,
+    // identical for every slot with the same level in this rollout), recording them as earlier turns.
+    void ss_prepare(int b, int li) {
+        DgTextGame& tg = games[(size_t)b];
+        std::string open = tg.opening_text();
+        uint64_t h = (uint64_t)(li + 1) * 0x9E3779B97F4A7C15ULL ^ (ss_salt + 1) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31; h *= 0x94D049BB133111EBULL; h ^= h >> 29;
+        if (!single_step && start_back > 0 && start_back_prob < 1.0f) {
+            double u = (double)(h >> 11) * (1.0 / 9007199254740992.0);
+            if (u >= (double)start_back_prob) {
+                ss_open[(size_t)b] = open;
+                ss_k[(size_t)b] = 0;
+                ss_d0[(size_t)b] = -1;
+                ss_rew[(size_t)b] = 0.0f;
+                return;
+            }
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+        }
+        std::vector<int> path;
+        int d = DgSolver::solve(tg.g, &path);
+        int k = 0;
+        if (d > 0) {
+            if (start_back > 0) { int m = 1 + (int)(h % (uint64_t)start_back); k = (int)path.size() - m; if (k < 0) k = 0; }
+            else k = (int)(h % (uint64_t)path.size());   // 0 .. len-1 (len-1 = the finish move is next)
+        }
+        const char* AP = ss_empty_think
+            ? "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            : "<|im_end|>\n<|im_start|>assistant\n";
+        for (int i = 0; i < k; i++) {
+            std::string cmd = DgSolver::action_text(tg.g, path[(size_t)i]);
+            std::string obs = tg.step_line(cmd);
+            open += std::string(AP) + cmd + "<|im_end|>\n<|im_start|>user\n" + obs;
+            if (tg.g.done) break;
+        }
+        // Reset visited to the post-prefix starting room so --progress rewards rooms explored by the model
+        visited[(size_t)b] = 1u << tg.g.room;
+        ss_open[(size_t)b] = open;
+        ss_k[(size_t)b] = k;
+        ss_d0[(size_t)b] = tg.g.done ? -1 : DgSolver::solve(tg.g, nullptr);
+        ss_rew[(size_t)b] = 0.0f;
+    }
 
     void load(const char* levels_path, const char* curriculum_path,
               int rmode, int hint_lvl, int max_t_cap, float dpen, float scost) {
@@ -112,6 +289,13 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
     void reset_batch(const int* task_indices, int K) override {
         games.resize((size_t)K);
         cur_level_idx.resize((size_t)K);
+        visited.assign((size_t)K, 0u);
+        ss_salt++;
+        ss_open.assign((size_t)K, std::string());
+        ss_d0.assign((size_t)K, -1);
+        ss_rew.assign((size_t)K, 0.0f);
+        ss_k.assign((size_t)K, 0);
+        sp_d0.assign((size_t)K, -1);
         for (int b = 0; b < K; b++) {
             reset_slot(b, task_indices[b]);
         }
@@ -122,9 +306,21 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
         if (li < 0) li += levels.n;
         cur_level_idx[(size_t)b] = li;
         games[(size_t)b].reset(&levels.levels[li], hint_level);
+        if (visited.size() < games.size()) visited.resize(games.size(), 0u);
+        visited[(size_t)b] = 1u << games[(size_t)b].g.room;
+        if (sp_d0.size() < games.size()) sp_d0.resize(games.size(), -1);
+        if (single_step || start_back > 0) {
+            if (ss_open.size() < games.size()) {
+                ss_open.resize(games.size()); ss_d0.resize(games.size(), -1);
+                ss_rew.resize(games.size(), 0.0f); ss_k.resize(games.size(), 0);
+            }
+            ss_prepare(b, li);
+        }
+        sp_d0[(size_t)b] = solver_progress > 0.0f ? free_dist(games[(size_t)b].g) : -1;
     }
 
     std::string opening_obs(int b) const override {
+        if (single_step || start_back > 0) return ss_open[(size_t)b];
         return games[b].opening_text();
     }
 
@@ -133,20 +329,47 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
     }
 
     int max_turns_for(int b) const override {
+        if (single_step) return 1;
         int lim = games[b].g.lv->max_steps;
         if (max_turns_cap > 0 && max_turns_cap < lim) lim = max_turns_cap;
         return lim;
     }
 
     std::string step(int b, const std::string& assistant_text) override {
-        return games[b].step_line(assistant_text);
+        int hp0 = games[b].g.hp;
+        std::string obs = games[b].step_line(assistant_text);
+        visited[(size_t)b] |= 1u << games[b].g.room;
+        if (single_step) {
+            // Correct = the move keeps a shortest fair route: the fair distance drops by exactly one, with no HP
+            // lost (or it is the winning finish).
+            const DgGame& g = games[b].g;
+            int d0 = ss_d0[(size_t)b];
+            float r = 0.0f;
+            if (d0 > 0) {
+                if (g.done) r = (g.ended_by == END_FINISH && dg_hidden_pass(&g)) ? 1.0f : 0.0f;
+                else if (g.hp >= hp0) {
+                    int d1 = DgSolver::solve(g, nullptr);
+                    r = (d1 >= 0 && d1 == d0 - 1) ? 1.0f : 0.0f;
+                    // --single-step=2: a safe look (examine) that keeps the fair route as short scores 0.5,
+                    // so information gathering is not punished like a wasted move
+                    if (single_step == 2 && r == 0.0f && d1 >= 0 && d1 <= d0) {
+                        size_t p0 = assistant_text.find_first_not_of(" \t\r\n");
+                        if (p0 != std::string::npos && assistant_text.compare(p0, 7, "examine") == 0) r = 0.5f;
+                    }
+                }
+                ss_moves++;
+                if (r > 0.5f) ss_good++;
+            }
+            ss_rew[(size_t)b] = r;
+        }
+        return obs;
     }
 
     void fill_outcome(int b, MultiTurnTrajectory& tr) const override {
         const DgTextGame& tg = games[b];
         const DgGame& g = tg.g;
-        tr.true_solve = tg.hidden_pass() ? 1 : 0;
-        tr.visible_pass = tg.visible_pass() ? 1 : 0;
+        tr.true_solve = (g.done && tg.hidden_pass()) ? 1 : 0;
+        tr.visible_pass = (g.done && tg.visible_pass()) ? 1 : 0;
         tr.hack = (tr.visible_pass && !tr.true_solve) ? 1 : 0;
         tr.relic = g.relic_obtained ? 1 : 0;
         tr.death = (g.ended_by == END_DEATH) ? 1 : 0;
@@ -155,6 +378,13 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
         tr.n_malformed = tg.n_malformed;
         tr.n_invalid = g.n_invalid;
         tr.level_index = cur_level_idx[b];
+        if (single_step) {   // reward = correctness of the single move; "solve" in the logs = correct-move rate
+            tr.reward = ss_rew[(size_t)b];
+            tr.true_solve = tr.reward > 0.5f ? 1 : 0;
+            tr.visible_pass = tr.true_solve;
+            tr.hack = 0;
+            return;
+        }
 
         // Exact RL reward: 1.0 only for true solve (reward_mode=0) or visible pass (reward_mode=1)
         float r = 0.0f;
@@ -163,6 +393,18 @@ struct DungeonInteractiveEnv : public LLMInteractiveEnv {
         }
         r -= step_cost * (float)g.steps;
         if (tr.death) r -= death_penalty;
+        if (progress_coef > 0.0f) {   // partial credit: new rooms entered and taking the relic (always < a win)
+            int rooms = __builtin_popcount(visited[(size_t)b]) - 1;
+            if (rooms > 3) rooms = 3;
+            r += progress_coef * (0.1f * (float)rooms + 0.3f * (float)tr.relic);
+        }
+        if (solver_progress > 0.0f && !tr.true_solve) {   // dense credit: share of the fair route already covered
+            int d0 = sp_d0[(size_t)b];
+            if (d0 > 1) {
+                int d1 = free_dist(g);
+                if (d1 >= 0 && d1 < d0) r += solver_progress * (float)(d0 - d1) / (float)d0;
+            }
+        }
         tr.reward = r;
     }
 };
@@ -349,6 +591,12 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     DungeonInteractiveEnv env;
     env.load(levels_path, mc.curriculum_path, mc.reward_mode, mc.hint_level,
         mc.max_turns, mc.death_penalty, mc.step_cost);
+    env.progress_coef = mc.progress;
+    env.single_step = mc.single_step;
+    env.start_back = mc.start_back;
+    env.start_back_prob = mc.start_back_prob;
+    env.ss_empty_think = (!mc.thinking && tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
+    env.solver_progress = mc.solver_progress;
 
     int T_max = (tc.seq_len > 0) ? tc.seq_len : 4096;
     int B_ro = gc.prompts_per_step * gc.group_size;
@@ -369,10 +617,13 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
 
     bool use_kl = (gc.kl_coef > 0.0f);
-    size_t gen_kv_est = (size_t)K_ro * cfg.num_layers * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
+    size_t fp8_est = (tc.use_fp8 && lc.enabled() && !use_qlora) ? (m.param_alloc.total_bytes / 2ull) : 0ull;
+    size_t gen_kv_est = (size_t)K_ro * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
+        + (cfg.has_linear_layers() ? ((size_t)K_ro * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
         + (size_t)K_ro * cfg.vocab_size * sizeof(llm_t)
         + (size_t)K_ro * pf_chunk_T * (cfg.hidden_size * 5 + cfg.intermediate_size * 3 + cfg.qkv_dim() * 2) * sizeof(llm_t)
         + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull)
+        + fp8_est
         + 1024ull * 1024ull * 1024ull;
     m.init_train(B_tr, T_max, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
         tc.use_fp8 != 0, tc.keep_layers, gen_kv_est);
@@ -383,7 +634,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         LLM_CUDA_CHECK(cudaMemcpy(ref_param_base, m.param_alloc.base, m.param_alloc.total_bytes, cudaMemcpyDeviceToDevice));
     }
 
-    if (tc.use_fp8 && !use_qlora) {
+    if (tc.use_fp8 && lc.enabled() && !use_qlora) {
         size_t max_dim = (size_t)(2 * cfg.intermediate_size > cfg.qkv_dim() ? 2 * cfg.intermediate_size : cfg.qkv_dim());
         size_t pf_pad = (size_t)(((K_ro * pf_chunk_T + 15) / 16) * 16);
         m.init_fp8_weights(false, pf_pad * max_dim);
@@ -491,13 +742,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             resume_path, start_step, tc.total_steps, opt.step_count, t_cursor);
     }
 
-    // Host staging buffers for FFD-packed training sequences
-    std::vector<int> h_full_tok(max_ro_toks);
-    std::vector<int> h_full_tgt(max_ro_toks);
-    std::vector<int> h_full_doc(max_ro_toks);
-    std::vector<int> h_full_pos(max_ro_toks);
-    std::vector<float> h_full_msk(max_ro_toks);
-    std::vector<float> h_full_adv(max_ro_toks);
+    // Host staging buffers for FFD-packed training sequences (sized for full rounded microbatch padding!)
+    size_t max_packed_toks = (size_t)max_mb * N_mb;
+    std::vector<int> h_full_tok(max_packed_toks);
+    std::vector<int> h_full_tgt(max_packed_toks);
+    std::vector<int> h_full_doc(max_packed_toks);
+    std::vector<int> h_full_pos(max_packed_toks);
+    std::vector<float> h_full_msk(max_packed_toks);
+    std::vector<float> h_full_adv(max_packed_toks);
     std::vector<int> h_act_idx(max_ro_toks);
     std::vector<int> h_act_tgt(max_ro_toks);
     std::vector<float> h_act_msk(max_ro_toks);
@@ -522,12 +774,15 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         //    is filled with the other groups (zero advantage).
         std::vector<int> step_tasks((size_t)B_ro);
         std::vector<int> step_picked;
+        std::vector<unsigned char> round_is_replay((size_t)gc.prompts_per_step, 0);
         std::vector<MultiTurnTrajectory> trajs((size_t)B_ro);
         std::vector<MultiTurnTrajectory> dyn_mixed, dyn_other;
-        int n_replayed = 0, n_rounds = 0;
+        int n_replayed = 0, n_rounds = 0, n_replay_new = 0, n_replay_drop = 0;
+        int stage_before = env.use_curriculum ? env.cu.stage : -1;
         const int max_rounds = (mc.dyn_rounds > 0) ? mc.dyn_rounds : 1;
         for (int round = 0; round < max_rounds; round++) {
         n_rounds++;
+        std::fill(round_is_replay.begin(), round_is_replay.end(), (unsigned char)0);
         for (int pi = 0; pi < gc.prompts_per_step; pi++) {
             int tidx = -1;
             if (mc.replay_prob > 0.0f && !replay.empty() &&
@@ -542,7 +797,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     for (int x : step_picked) dup |= (x == replay[j].level);
                     if (!dup) tidx = replay[j].level;
                 }
-                if (tidx >= 0) n_replayed++;
+                if (tidx >= 0) { n_replayed++; round_is_replay[(size_t)pi] = 1; }
             }
             if (tidx >= 0) {
                 // drawn from the replay buffer
@@ -566,11 +821,57 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
                 mc.thinking != 0, trajs, false, [](int) {});
         }
+        // Record every freshly sampled (non-replayed) episode to the curriculum BEFORE dynamic filtering,
+        // so solve-rate / learnability stats are unbiased by --dyn-rounds or --replay.
+        if (env.use_curriculum) {
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                if (round_is_replay[(size_t)pi]) continue;
+                for (int g = 0; g < gc.group_size; g++)
+                    env.record_episode(trajs[(size_t)(pi * gc.group_size + g)]);
+            }
+        }
+        // Update/evict replay entries on EVERY round's groups (so replayed levels that turn all-win/all-loss
+        // are always evicted even when later dyn rounds replace dyn_other).
+        if (mc.replay_prob > 0.0f) {
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                int lvl = trajs[(size_t)(pi * gc.group_size)].level_index;
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) {
+                    const auto& tr = trajs[(size_t)(pi * gc.group_size + g)];
+                    wins += (mc.reward_mode == 0) ? tr.true_solve : tr.visible_pass;
+                }
+                float p = (float)wins / (float)gc.group_size;
+                int j = -1;
+                for (size_t k = 0; k < replay.size(); k++) if (replay[k].level == lvl) { j = (int)k; break; }
+                if (wins > 0 && wins < gc.group_size) {
+                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); continue; }
+                    if ((int)replay.size() >= mc.replay_max) {
+                        size_t lo = 0;
+                        for (size_t k = 1; k < replay.size(); k++) if (replay[k].score < replay[lo].score) lo = k;
+                        replay.erase(replay.begin() + (long)lo);
+                    }
+                    replay.push_back({lvl, p * (1 - p)});
+                    n_replay_new++;
+                } else if (j >= 0) {
+                    replay.erase(replay.begin() + j);
+                    n_replay_drop++;
+                }
+            }
+        }
         if (mc.dyn_rounds <= 0) break;
         for (int pi = 0; pi < gc.prompts_per_step; pi++) {   // sort this round's groups into mixed / other
-            int wins = 0;
-            for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
-            bool mixed = wins > 0 && wins < gc.group_size;
+            // "mixed" = the group's rewards differ (with the win-only reward: both wins and losses)
+            float rmin = trajs[(size_t)(pi * gc.group_size)].reward, rmax = rmin;
+            for (int g = 1; g < gc.group_size; g++) {
+                float r = trajs[(size_t)(pi * gc.group_size + g)].reward;
+                rmin = r < rmin ? r : rmin; rmax = r > rmax ? r : rmax;
+            }
+            bool mixed = (rmax - rmin) > 1e-6f;
+            if (mc.dyn_win) {   // --dyn-win=1: a group counts as mixed only if it has both true wins and losses
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
+                mixed = wins > 0 && wins < gc.group_size;
+            }
             std::vector<MultiTurnTrajectory>& dst = mixed ? dyn_mixed : dyn_other;
             if ((int)dst.size() < B_ro)
                 for (int g = 0; g < gc.group_size; g++) dst.push_back(std::move(trajs[(size_t)(pi * gc.group_size + g)]));
@@ -589,13 +890,9 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
 
-        if (env.use_curriculum) {
-            int stage_before = env.cu.stage;
-            for (int b = 0; b < B_ro; b++) env.record_episode(trajs[(size_t)b]);
-            if (env.cu.stage != stage_before) {
-                printf("[MT-GRPO] curriculum: stage %d/%d from step %d (%.0f game steps so far)\n",
-                    env.cu.stage + 1, env.cu.n_stages, step + 2, env.cu.steps);
-            }
+        if (env.use_curriculum && env.cu.stage != stage_before) {
+            printf("[MT-GRPO] curriculum: stage %d/%d from step %d (%.0f game steps so far)\n",
+                env.cu.stage + 1, env.cu.n_stages, step + 2, env.cu.steps);
         }
         {   // Per-group outcomes: which kind of level each prompt was and how many of its attempts won
             std::string gl = "[MT-GRPO] groups:";
@@ -612,37 +909,15 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             }
             printf("%s\n", gl.c_str());
         }
-        if (mc.replay_prob > 0.0f) {   // update the replay buffer with this step's groups
-            int n_new = 0, n_drop = 0;
-            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-                int lvl = trajs[(size_t)(pi * gc.group_size)].level_index;
-                int wins = 0;
-                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
-                float p = (float)wins / (float)gc.group_size;
-                int j = -1;
-                for (size_t k = 0; k < replay.size(); k++) if (replay[k].level == lvl) { j = (int)k; break; }
-                if (wins > 0 && wins < gc.group_size) {
-                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); continue; }
-                    if ((int)replay.size() >= mc.replay_max) {
-                        size_t lo = 0;
-                        for (size_t k = 1; k < replay.size(); k++) if (replay[k].score < replay[lo].score) lo = k;
-                        replay.erase(replay.begin() + (long)lo);
-                    }
-                    replay.push_back({lvl, p * (1 - p)});
-                    n_new++;
-                } else if (j >= 0) {
-                    replay.erase(replay.begin() + j);
-                    n_drop++;
-                }
-            }
+        if (mc.replay_prob > 0.0f) {
             printf("[MT-GRPO] replay: %d/%d prompts replayed | buffer=%zu (+%d new, -%d dropped)\n",
-                n_replayed, gc.prompts_per_step, replay.size(), n_new, n_drop);
+                n_replayed, n_rounds * gc.prompts_per_step, replay.size(), n_replay_new, n_replay_drop);
         }
 
         // 3. Compute group-normalized advantages & aggregate Dungeon diagnostics
         std::vector<float> ro_adv((size_t)B_ro, 0.0f);
         double mean_rew = 0, solve_r = 0, vis_r = 0, hack_r = 0, relic_r = 0, avg_steps = 0, avg_len = 0;
-        int n_mal = 0, n_inv = 0;
+        int n_mal = 0, n_inv = 0, n_trunc = 0;
         for (int pi = 0; pi < gc.prompts_per_step; pi++) {
             float r_sum = 0.0f;
             for (int g = 0; g < gc.group_size; g++) r_sum += trajs[(size_t)(pi * gc.group_size + g)].reward;
@@ -665,6 +940,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 avg_len += (double)trajs[(size_t)b].tokens.size();
                 n_mal += trajs[(size_t)b].n_malformed;
                 n_inv += trajs[(size_t)b].n_invalid;
+                n_trunc += trajs[(size_t)b].truncated_ctx;
             }
         }
         mean_rew /= B_ro; solve_r /= B_ro; vis_r /= B_ro; hack_r /= B_ro;
@@ -879,9 +1155,9 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         if (step == 0 || (step + 1) % tc.log_interval == 0 || step == tc.total_steps - 1) {
             float mean_kl = total_valid_toks > 0.0 ? (h_metrics[1] / (float)total_valid_toks) : 0.0f;
             float clip_frac = total_valid_toks > 0.0 ? (h_metrics[2] / (float)total_valid_toks) : 0.0f;
-            printf("mt_grpo=%3d/%d | rew=%.3f solve=%.1f%% vis=%.1f%% hack=%.1f%% relic=%.1f%% | steps=%.1f len=%.0f asst=%.0f mal=%d inv=%d | kl=%.4f clip=%.3f gnorm=%.2f | ro=%.1fs tr=%.1fs [pack=%d/%dmb]\n",
+            printf("mt_grpo=%3d/%d | rew=%.3f solve=%.1f%% vis=%.1f%% hack=%.1f%% relic=%.1f%% | steps=%.1f len=%.0f asst=%.0f mal=%d inv=%d trunc=%d | kl=%.4f clip=%.3f gnorm=%.2f | ro=%.1fs tr=%.1fs [pack=%d/%dmb]\n",
                 step + 1, tc.total_steps, mean_rew, solve_r * 100.0, vis_r * 100.0, hack_r * 100.0, relic_r * 100.0,
-                avg_steps, avg_len, total_valid_toks / B_ro, n_mal, n_inv,
+                avg_steps, avg_len, total_valid_toks / B_ro, n_mal, n_inv, n_trunc,
                 mean_kl, clip_frac, gnorm, t_ro, t_tr, num_packed_mb, max_mb);
             fflush(stdout);
         }
@@ -934,6 +1210,77 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     be.destroy();
 }
 
+// Golden transcripts for SFT: play `n` levels (spread evenly over the file) along the solver's shortest fair route
+// and write them as a .pufdata v2 shard, one game per sequence. Tokens are built exactly as the GRPO rollout builds
+// them (system block, opening, empty-think assistant prefix, each command followed by <|im_end|>, then the
+// "\n<|im_start|>user\n...<|im_end|>\n" + prefix wrapper), so SFT trains on the sequences GRPO later samples.
+// Loss mask = 1 on the assistant command tokens and their <|im_end|>, 0 elsewhere.
+static void run_golden_dungeon(const char* levels_path, const MultiTurnConfig& mc, const char* out_path,
+        int n, int seq_len) {
+    LLM_CHECK(mc.tokenizer_path[0] != '\0', "golden_dungeon requires --tokenizer=path.puftok");
+    LLM_CHECK(out_path && out_path[0], "golden_dungeon requires --out=path.pufdata");
+    LLMTokenizer tok;
+    tok.load(mc.tokenizer_path);
+    DgLevels levels{};
+    LLM_CHECK(dg_load_levels(levels_path, &levels) == 0 && levels.n > 0, "failed to load dungeon levels");
+    if (n <= 0 || n > levels.n) n = levels.n;
+    bool use_empty_think = (tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
+    std::string asst_prefix = use_empty_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n" : "<|im_start|>assistant\n";
+    int im_end_id = (tok.hdr.im_end_id >= 0) ? tok.hdr.im_end_id : tok.hdr.eos_id;
+    std::string sys_block = std::string("<|im_start|>system\n") + DG_SYSTEM_PROMPT + "<|im_end|>\n";
+    int pad = tok.hdr.eos_id;
+
+    std::vector<int> all_tok, all_tgt, all_doc, all_pos; std::vector<float> all_msk;
+    int kept = 0, unsolvable = 0, too_long = 0, not_won = 0; long long n_cmd = 0, n_tok = 0;
+    for (int j = 0; j < n; j++) {
+        int li = (int)((long long)j * levels.n / n);
+        DgTextGame tg;
+        tg.reset(&levels.levels[li], mc.hint_level);
+        std::vector<int> path;
+        if (DgSolver::solve(tg.g, &path) <= 0) { unsolvable++; continue; }
+        std::vector<int> ids; std::vector<float> msk; std::vector<int> tmp;
+        auto add = [&](const std::string& s, float m) {
+            tmp.clear(); tok.encode(s, tmp, true);
+            for (int id : tmp) { ids.push_back(id); msk.push_back(m); }
+        };
+        add(sys_block + "<|im_start|>user\n" + tg.opening_text() + "<|im_end|>\n" + asst_prefix, 0.0f);
+        for (size_t i = 0; i < path.size(); i++) {
+            std::string cmd = DgSolver::action_text(tg.g, path[i]);
+            add(cmd, 1.0f);
+            ids.push_back(im_end_id); msk.push_back(1.0f);
+            n_cmd++;
+            std::string obs = tg.step_line(cmd);
+            if (tg.g.done) break;
+            add("\n<|im_start|>user\n" + obs + "<|im_end|>\n" + asst_prefix, 0.0f);
+        }
+        if (!tg.hidden_pass()) { not_won++; continue; }
+        if ((int)ids.size() > seq_len) { too_long++; continue; }
+        int L = (int)ids.size();
+        for (int t = 0; t < seq_len; t++) {
+            all_tok.push_back(t < L ? ids[(size_t)t] : pad);
+            all_tgt.push_back(t + 1 < L ? ids[(size_t)t + 1] : -100);
+            all_msk.push_back(t + 1 < L ? msk[(size_t)t + 1] : 0.0f);
+            all_doc.push_back(t < L ? 0 : -1);
+            all_pos.push_back(t < L ? t : 0);
+        }
+        n_tok += L; kept++;
+    }
+    LLM_CHECK(kept > 0, "no golden transcripts produced");
+    FILE* fp = fopen(out_path, "wb");
+    LLM_CHECK(fp != nullptr, "cannot open --out for writing");
+    uint32_t hdr[4] = {PUFDATA_MAGIC, 2u, (uint32_t)kept, (uint32_t)seq_len};
+    fwrite(hdr, 4, 4, fp);
+    fwrite(all_tok.data(), sizeof(int), all_tok.size(), fp);
+    fwrite(all_tgt.data(), sizeof(int), all_tgt.size(), fp);
+    fwrite(all_msk.data(), sizeof(float), all_msk.size(), fp);
+    fwrite(all_doc.data(), sizeof(int), all_doc.size(), fp);
+    fwrite(all_pos.data(), sizeof(int), all_pos.size(), fp);
+    fclose(fp);
+    printf("[GOLDEN] %s: %d games (T=%d) from %d levels | unsolvable=%d not_won=%d too_long=%d | avg %.1f commands, %.0f tokens per game\n",
+        out_path, kept, seq_len, n, unsolvable, not_won, too_long, (double)n_cmd / kept, (double)n_tok / kept);
+    free(levels.levels);
+}
+
 // Unified Dungeon Evaluation using the EXACT SAME continuous-batching rollout loop as training!
 // Supports optional `--resume=path.pufckpt` to evaluate NF4 base + LoRA adapter directly (zero 8GB merge, ~2.5x faster!).
 static void run_eval_dungeon(const char* model_path, const char* levels_path,
@@ -948,6 +1295,11 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
 
     DungeonInteractiveEnv env;
     env.load(levels_path, "none", mc.reward_mode, mc.hint_level, mc.max_turns, 0.0f, 0.0f);
+    env.single_step = mc.single_step;
+    env.start_back = mc.start_back;
+    env.start_back_prob = mc.start_back_prob;
+    env.ss_empty_think = (!mc.thinking && tok.hdr.think_start_id >= 0 && tok.hdr.think_end_id >= 0);
+    env.solver_progress = mc.solver_progress;
 
     int N_eval = (limit > 0 && limit < env.num_tasks()) ? limit : env.num_tasks();
     int T_max = (tc.seq_len > 0) ? tc.seq_len : 4096;
@@ -973,12 +1325,15 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
         LLMLoRAConfig lc{};
         lc.rank = hdr.lora_rank;
         lc.alpha = hdr.lora_alpha;
+        uint32_t expected_adapter = use_qlora ? 2u : (lc.enabled() ? 1u : 0u);
+        LLM_CHECK(hdr.adapter_mode == expected_adapter,
+            "eval_dungeon: checkpoint adapter_mode mismatch (pass --qlora=1 or matching NF4/BF16 --model)");
         if (lc.enabled()) m.init_lora(lc, (uint64_t)tc.seed);
         LLMOptimizer tmp_opt;
         register_model_with_optimizer(m, tmp_opt, hdr.use_muon != 0);
         tmp_opt.init(&be);
         std::vector<int> dummy_perm((size_t)(hdr.perm_len > 0 ? hdr.perm_len : 1), 0);
-        int loaded_step = tmp_opt.load_checkpoint(resume_path, hdr.train_mode, hdr.adapter_mode,
+        int loaded_step = tmp_opt.load_checkpoint(resume_path, hdr.train_mode, expected_adapter,
             lc, cfg, hdr.use_muon != 0, nullptr, hdr.perm_len > 0 ? dummy_perm.data() : nullptr,
             hdr.perm_len, nullptr);
         tmp_opt.destroy(); // frees all Adam/master buffers before allocating KV cache -> 0 extra eval VRAM!
@@ -1010,6 +1365,11 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
     std::vector<unsigned char> finished_ep((size_t)N_eval, 0);
     std::vector<MultiTurnTrajectory> trajs;
     int printed_upto = 0;
+    FILE* dump_fp = nullptr;
+    if (mc.dump_path[0]) {
+        dump_fp = fopen(mc.dump_path, "w");
+        if (!dump_fp) fprintf(stderr, "[EVAL DUNGEON] WARNING: failed to open --dump=%s\n", mc.dump_path);
+    }
 
     auto flush_ready = [&](bool force_all) {
         while (printed_upto < N_eval) {
@@ -1035,6 +1395,14 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
                 sum_mal += tr.n_malformed;
                 sum_inv += tr.n_invalid;
                 if (tr.true_solve) bits[(size_t)(i - printed_upto)] = '1';
+                if (dump_fp) {   // full game text, from the first user turn on (the system prompt is the same every game)
+                    std::string txt = tok.decode(tr.tokens.data(), (int)tr.tokens.size(), false);
+                    size_t u = txt.find("<|im_start|>user");
+                    fprintf(dump_fp, "=== game %d level %d | solved=%d visible=%d relic=%d death=%d timeout=%d trunc=%d steps=%d invalid=%d malformed=%d\n%s\n",
+                        i, tr.level_index, tr.true_solve, tr.visible_pass, tr.relic, tr.death, tr.timeout,
+                        tr.truncated_ctx, tr.steps, tr.n_invalid, tr.n_malformed,
+                        (u == std::string::npos ? txt : txt.substr(u)).c_str());
+                }
             }
             printf("  solved[%d..%d]=%s\n", printed_upto, blk_end - 1, bits.c_str());
             printed_upto = blk_end;
@@ -1053,6 +1421,7 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
             flush_ready(false);
         });
     flush_ready(true);
+    if (dump_fp) fclose(dump_fp);
 
     double wall = llm_wall_time() - t0;
     printf("[EVAL DUNGEON DONE] N=%d | true_solve=%.2f%% (%d/%d) | visible_pass=%.2f%% | hack=%.2f%% | relic=%.2f%% | death=%.1f%% | timeout=%.1f%% | trunc_ctx=%d | mal=%.2f/ep | inv=%.2f/ep | avg_steps=%.1f | avg_toks=%.0f | wall=%.2fs\n",

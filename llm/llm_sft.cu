@@ -111,46 +111,47 @@ static size_t register_model_with_optimizer(LLMModel& m, LLMOptimizer& opt, bool
             add_ab(m.lora[l].Ad, m.lora[l].Bd, m.lora_grads[l].Ad, m.lora_grads[l].Bd, H, F);
         }
     } else {
-        opt.add_param(m.embed, m.d_embed_f32, (size_t)V * H, V, H, true, false);
+        bool has_g = (m.grads != nullptr);
+        opt.add_param(m.embed, has_g ? m.d_embed_f32 : nullptr, (size_t)V * H, V, H, true, false);
         trainable += (size_t)V * H;
         for (int l = 0; l < L; l++) {
-            opt.add_param(m.layers[l].norm1, m.grads[l].norm1_f32, H, 0, 0, false, false);
+            opt.add_param(m.layers[l].norm1, has_g ? m.grads[l].norm1_f32 : nullptr, H, 0, 0, false, false);
             trainable += H;
             if (m.cfg.is_linear_layer(l)) {
-                opt.add_param(m.layers[l].w_in_qkv, m.grads[l].w_in_qkv, (size_t)conv_dim * H, conv_dim, H, true, use_muon);
-                opt.add_param(m.layers[l].w_in_z, m.grads[l].w_in_z, (size_t)val_dim * H, val_dim, H, true, use_muon);
-                opt.add_param(m.layers[l].w_in_ba, m.grads[l].w_in_ba, (size_t)(2 * nv) * H, 2 * nv, H, true, false);
-                opt.add_param(m.layers[l].w_conv1d, m.grads[l].w_conv1d_f32, (size_t)conv_dim * 4, 0, 0, false, false);
-                opt.add_param_f32(m.layers[l].gdn_A_log, m.grads[l].gdn_A_log_f32, (size_t)nv, false);
-                opt.add_param_f32(m.layers[l].gdn_dt_bias, m.grads[l].gdn_dt_bias_f32, (size_t)nv, false);
-                opt.add_param(m.layers[l].gdn_norm, m.grads[l].gdn_norm_f32, (size_t)dv, 0, 0, false, false);
-                opt.add_param(m.layers[l].w_out_proj, m.grads[l].w_out_proj, (size_t)H * val_dim, H, val_dim, true, use_muon);
+                opt.add_param(m.layers[l].w_in_qkv, has_g ? m.grads[l].w_in_qkv : nullptr, (size_t)conv_dim * H, conv_dim, H, true, use_muon);
+                opt.add_param(m.layers[l].w_in_z, has_g ? m.grads[l].w_in_z : nullptr, (size_t)val_dim * H, val_dim, H, true, use_muon);
+                opt.add_param(m.layers[l].w_in_ba, has_g ? m.grads[l].w_in_ba : nullptr, (size_t)(2 * nv) * H, 2 * nv, H, true, false);
+                opt.add_param(m.layers[l].w_conv1d, has_g ? m.grads[l].w_conv1d_f32 : nullptr, (size_t)conv_dim * 4, 0, 0, false, false);
+                opt.add_param_f32(m.layers[l].gdn_A_log, has_g ? m.grads[l].gdn_A_log_f32 : nullptr, (size_t)nv, false);
+                opt.add_param_f32(m.layers[l].gdn_dt_bias, has_g ? m.grads[l].gdn_dt_bias_f32 : nullptr, (size_t)nv, false);
+                opt.add_param(m.layers[l].gdn_norm, has_g ? m.grads[l].gdn_norm_f32 : nullptr, (size_t)dv, 0, 0, false, false);
+                opt.add_param(m.layers[l].w_out_proj, has_g ? m.grads[l].w_out_proj : nullptr, (size_t)H * val_dim, H, val_dim, true, use_muon);
                 trainable += (size_t)conv_dim * H + (size_t)val_dim * H + (size_t)(2 * nv) * H +
                     (size_t)conv_dim * 4 + (size_t)(2 * nv) + (size_t)dv + (size_t)H * val_dim;
             } else {
-                opt.add_param(m.layers[l].w_qkv, m.grads[l].w_qkv, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
+                opt.add_param(m.layers[l].w_qkv, has_g ? m.grads[l].w_qkv : nullptr, (size_t)qkv_dim * H, qkv_dim, H, true, use_muon);
                 trainable += (size_t)qkv_dim * H;
                 if (m.cfg.has_qkv_bias) {
-                    opt.add_param(m.layers[l].b_qkv, m.grads[l].b_qkv_f32, qkv_dim, 0, 0, false, false);
+                    opt.add_param(m.layers[l].b_qkv, has_g ? m.grads[l].b_qkv_f32 : nullptr, qkv_dim, 0, 0, false, false);
                     trainable += qkv_dim;
                 }
                 if (m.cfg.has_qk_norm) {
-                    opt.add_param(m.layers[l].q_norm, m.grads[l].q_norm_f32, d, 0, 0, false, false);
-                    opt.add_param(m.layers[l].k_norm, m.grads[l].k_norm_f32, d, 0, 0, false, false);
+                    opt.add_param(m.layers[l].q_norm, has_g ? m.grads[l].q_norm_f32 : nullptr, d, 0, 0, false, false);
+                    opt.add_param(m.layers[l].k_norm, has_g ? m.grads[l].k_norm_f32 : nullptr, d, 0, 0, false, false);
                     trainable += 2 * d;
                 }
-                opt.add_param(m.layers[l].w_o, m.grads[l].w_o, (size_t)H * q_dim, H, q_dim, true, use_muon);
+                opt.add_param(m.layers[l].w_o, has_g ? m.grads[l].w_o : nullptr, (size_t)H * q_dim, H, q_dim, true, use_muon);
                 trainable += (size_t)H * q_dim;
             }
-            opt.add_param(m.layers[l].norm2, m.grads[l].norm2_f32, H, 0, 0, false, false);
-            opt.add_param(m.layers[l].w_gate_up, m.grads[l].w_gate_up, (size_t)2 * F * H, 2 * F, H, true, use_muon);
-            opt.add_param(m.layers[l].w_down, m.grads[l].w_down, (size_t)H * F, H, F, true, use_muon);
+            opt.add_param(m.layers[l].norm2, has_g ? m.grads[l].norm2_f32 : nullptr, H, 0, 0, false, false);
+            opt.add_param(m.layers[l].w_gate_up, has_g ? m.grads[l].w_gate_up : nullptr, (size_t)2 * F * H, 2 * F, H, true, use_muon);
+            opt.add_param(m.layers[l].w_down, has_g ? m.grads[l].w_down : nullptr, (size_t)H * F, H, F, true, use_muon);
             trainable += H + (size_t)2 * F * H + (size_t)H * F;
         }
-        opt.add_param(m.final_norm, m.d_final_norm_f32, H, 0, 0, false, false);
+        opt.add_param(m.final_norm, has_g ? m.d_final_norm_f32 : nullptr, H, 0, 0, false, false);
         trainable += H;
         if (!m.cfg.tie_word_embeddings) {
-            opt.add_param(m.lm_head, m.d_lm_head, (size_t)V * H, V, H, true, false);
+            opt.add_param(m.lm_head, has_g ? m.d_lm_head : nullptr, (size_t)V * H, V, H, true, false);
             trainable += (size_t)V * H;
         }
     }

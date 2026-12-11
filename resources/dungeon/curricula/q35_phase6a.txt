@@ -1,0 +1,3 @@
+# Phase 6A: Single-step unlock for M2 boulder->plate, M6 mural->sealed_door (with distractors), wraith, and hub->exit map recall
+# Fixed weights (no `learn` so untouched buckets are never starved on a 30-step run)
+stage M2/easy=0.22 M2/hard=0.10 drill6=0.14 M6/easy=0.20 M6/hard=0.06 drill4=0.10 drill1/hard=0.08 singles/easy=0.10

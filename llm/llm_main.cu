@@ -188,6 +188,7 @@ int main(int argc, char** argv) {
     GRPOConfig gc;
     MultiTurnConfig mc;
     bool seq_explicit = false;
+    bool batch_explicit = false;
 
     for (int i = 2; i < argc; i++) {
         const char* v = nullptr;
@@ -208,7 +209,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--grpo-epochs=", &v)) gc.grpo_epochs = atoi(v);
         else if (match_arg(argv[i], "--kl-coef=", &v)) gc.kl_coef = (float)atof(v);
         else if (match_arg(argv[i], "--clip-eps=", &v)) gc.clip_eps = (float)atof(v);
-        else if (match_arg(argv[i], "--batch=", &v)) { tc.micro_batch_size = atoi(v); gc.train_micro_batch = atoi(v); }
+        else if (match_arg(argv[i], "--batch=", &v)) { tc.micro_batch_size = atoi(v); gc.train_micro_batch = atoi(v); batch_explicit = true; }
         else if (match_arg(argv[i], "--seq=", &v)) { tc.seq_len = atoi(v); seq_explicit = true; }
         else if (match_arg(argv[i], "--accum=", &v)) tc.grad_accum_steps = atoi(v);
         else if (match_arg(argv[i], "--steps=", &v)) tc.total_steps = atoi(v);
@@ -236,6 +237,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--backend=", &v)) snprintf(tc.backend, sizeof(tc.backend), "%s", v);
         else if (match_arg(argv[i], "--env=", &v)) snprintf(mc.env_name, sizeof(mc.env_name), "%s", v);
         else if (match_arg(argv[i], "--tokenizer=", &v)) snprintf(mc.tokenizer_path, sizeof(mc.tokenizer_path), "%s", v);
+        else if (match_arg(argv[i], "--dump=", &v)) snprintf(mc.dump_path, sizeof(mc.dump_path), "%s", v);
         else if (match_arg(argv[i], "--curriculum=", &v)) snprintf(mc.curriculum_path, sizeof(mc.curriculum_path), "%s", v);
         else if (match_arg(argv[i], "--rollout-batch=", &v)) mc.rollout_batch = atoi(v);
         else if (match_arg(argv[i], "--max-turn-tokens=", &v)) mc.max_turn_tokens = atoi(v);
@@ -248,6 +250,12 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--replay=", &v)) mc.replay_prob = (float)atof(v);
         else if (match_arg(argv[i], "--replay-max=", &v)) mc.replay_max = atoi(v);
         else if (match_arg(argv[i], "--dyn-rounds=", &v)) mc.dyn_rounds = atoi(v);
+        else if (match_arg(argv[i], "--progress=", &v)) mc.progress = (float)atof(v);
+        else if (match_arg(argv[i], "--single-step=", &v)) mc.single_step = atoi(v);
+        else if (match_arg(argv[i], "--start-back=", &v)) mc.start_back = atoi(v);
+        else if (match_arg(argv[i], "--start-back-prob=", &v)) mc.start_back_prob = (float)atof(v);
+        else if (match_arg(argv[i], "--solver-progress=", &v)) mc.solver_progress = (float)atof(v);
+        else if (match_arg(argv[i], "--dyn-win=", &v)) mc.dyn_win = atoi(v);
         else {
             fprintf(stderr, "Unknown arg: %s\n", argv[i]);
             return 1;
@@ -268,6 +276,7 @@ int main(int argc, char** argv) {
         LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
         if (strcmp(mc.env_name, "dungeon") == 0) {
             if (!seq_explicit) tc.seq_len = 4096;
+            if (!batch_explicit) gc.train_micro_batch = 1;
             run_grpo_multiturn(model_path, data_path, out_path, tc, lc, gc, mc, resume_path, ckpt_out_path);
         } else if (strcmp(mc.env_name, "gsm8k") == 0) {
             run_grpo(model_path, data_path, out_path, tc, lc, gc, resume_path, ckpt_out_path);
@@ -279,6 +288,9 @@ int main(int argc, char** argv) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_gsm8k requires --model and --data");
         run_eval_gsm8k(model_path, data_path, tc.micro_batch_size, max_new, eval_limit,
             tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
+    } else if (strcmp(mode, "golden_dungeon") == 0) {
+        LLM_CHECK(data_path[0], "golden_dungeon requires --data");
+        run_golden_dungeon(data_path, mc, out_path, eval_limit, seq_explicit ? tc.seq_len : 4096);
     } else if (strcmp(mode, "eval_dungeon") == 0) {
         LLM_CHECK(model_path[0] && data_path[0], "eval_dungeon requires --model and --data");
         if (!seq_explicit) tc.seq_len = 4096;

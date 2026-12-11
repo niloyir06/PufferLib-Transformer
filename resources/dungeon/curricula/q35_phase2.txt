@@ -1,0 +1,3 @@
+# Phase 2: Full-episode (t=0) mastery of all 8 atomic skills, then decoys + pairs + 7-12 room nav (T=4096)
+stage drill1/easy=0.10 drill2=0.25 drill3/easy=0.15 drill4=0.20 drill5=0.15 drill6=0.15 learn solve=0.75 min=2k max=8k win=64
+stage singles/easy=0.15 pairs/easy=0.45 drill3/easy=0.10 drill4=0.10 drill6=0.10 drill1/hard=0.10 learn

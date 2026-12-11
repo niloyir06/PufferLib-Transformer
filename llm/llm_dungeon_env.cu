@@ -393,7 +393,7 @@ struct DgTextGame {
     bool item_visible_or_held(int k) const {
         if (k < 0 || k > DG_LEDGER) return false;
         if ((g.inv >> k) & 1) return true;
-        if (k < DG_N_ITEMS && !dg_dark(&g) && ((g.room_items[g.room] >> k) & 1)) return true;
+        if (!dg_dark(&g) && ((g.room_items[g.room] >> k) & 1)) return true;
         return false;
     }
 
@@ -445,9 +445,9 @@ struct DgTextGame {
         if (g.done) return "The level is over.";
         int k = parse_item_exact(item_arg);
         int dark = dg_dark(&g);
-        if (k < 0 || k >= DG_N_ITEMS || dark || !((g.room_items[g.room] >> k) & 1)) {
+        if (k < 0 || k > DG_LEDGER || dark || !((g.room_items[g.room] >> k) & 1)) {
             g.n_invalid++;
-            if (k >= 0 && k < DG_N_ITEMS && dark && ((g.room_items[g.room] >> k) & 1))
+            if (k >= 0 && k <= DG_LEDGER && dark && ((g.room_items[g.room] >> k) & 1))
                 return finish_turn("It's too dark to find that.");
             return finish_turn("You can't see that here.");
         }
@@ -456,7 +456,8 @@ struct DgTextGame {
         auto it = std::find(rvec.begin(), rvec.end(), k);
         if (it != rvec.end()) rvec.erase(it);
         g.inv |= BIT(k);
-        inv_order.push_back(k);
+        if (std::find(inv_order.begin(), inv_order.end(), k) == inv_order.end())
+            inv_order.push_back(k);
         if (k == IT_RELIC) g.relic_obtained = 1;
         return finish_turn(std::string("You take the ") + DG_TXT_ITEMS[k] + ".");
     }
@@ -472,7 +473,9 @@ struct DgTextGame {
         auto it = std::find(inv_order.begin(), inv_order.end(), k);
         if (it != inv_order.end()) inv_order.erase(it);
         g.room_items[g.room] |= BIT(k);
-        room_item_order[g.room].push_back(k);
+        auto& rvec = room_item_order[g.room];
+        if (std::find(rvec.begin(), rvec.end(), k) == rvec.end())
+            rvec.push_back(k);
         return finish_turn(std::string("You drop the ") + DG_TXT_ITEMS[k] + ".");
     }
 
@@ -783,10 +786,12 @@ struct DgTextGame {
         if (verb == "use") {
             std::string target;
             int k = match_item_prefix(args, &target);
-            if (k >= 0 && !target.empty()) {
+            if (k >= 0) {
+                if (target.empty()) return apply_malformed(ERR_SYNTAX);
                 target = strip_kw(target, "on");
                 target = strip_kw(target, "at");
-                if (!target.empty()) return apply_use(DG_TXT_ITEMS[k], target);
+                if (target.empty()) return apply_malformed(ERR_SYNTAX);
+                return apply_use(DG_TXT_ITEMS[k], target);
             }
             size_t lsp = args.find_last_of(" \t");
             if (lsp == std::string::npos) return apply_malformed(ERR_SYNTAX);
@@ -795,11 +800,13 @@ struct DgTextGame {
         if (verb == "combine") {
             std::string second;
             int k1 = match_item_prefix(args, &second);
-            if (k1 >= 0 && !second.empty()) {
+            if (k1 >= 0) {
+                if (second.empty()) return apply_malformed(ERR_SYNTAX);
                 second = strip_kw(second, "and");
                 second = strip_kw(second, "with");
                 if (!second.empty() && second[0] == '+') second = trim(second.substr(1));
-                if (!second.empty()) return apply_combine(DG_TXT_ITEMS[k1], second);
+                if (second.empty()) return apply_malformed(ERR_SYNTAX);
+                return apply_combine(DG_TXT_ITEMS[k1], second);
             }
             size_t lsp = args.find_last_of(" \t");
             if (lsp == std::string::npos) return apply_malformed(ERR_SYNTAX);
@@ -813,7 +820,8 @@ struct DgTextGame {
         if (verb == "write") {
             std::string wargs = strip_kw(strip_kw(args, "on"), "in");
             std::string target_norm, text;
-            if (match_target_prefix(wargs, &target_norm, &text) && !text.empty()) {
+            if (match_target_prefix(wargs, &target_norm, &text)) {
+                if (text.empty()) return apply_malformed(ERR_SYNTAX);
                 return apply_write(target_norm, text);
             }
             size_t fsp = wargs.find_first_of(" \t");

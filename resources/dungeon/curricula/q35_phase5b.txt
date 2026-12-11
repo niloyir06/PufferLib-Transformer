@@ -1,0 +1,3 @@
+# Phase 5B: Full-episode M3 crafting mastery (Stage 1), then M3 + full hard multi-mechanic consolidation (Stage 2)
+stage M3/easy=0.25 drill4=0.25 drill5=0.25 drill6=0.15 all=0.10 learn solve=0.65 min=4k max=12k win=64
+stage has:M3/easy=0.25 has:M3/hard=0.30 triples/hard=0.20 fours/hard=0.15 all=0.10 learn

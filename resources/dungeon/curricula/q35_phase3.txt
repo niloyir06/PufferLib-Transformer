@@ -1,0 +1,3 @@
+# Phase 3: Hard layouts & 3-4 interleaved mechanics with mixed reverse-start (--start-back=10 --start-back-prob=0.35, T=4096)
+stage triples/easy=0.35 pairs/hard=0.30 drill7=0.15 singles/hard=0.10 all=0.10 learn solve=0.60 min=3k max=12k win=64
+stage triples/hard=0.45 fours/hard=0.25 drill7=0.10 drill3/hard=0.05 drill4=0.05 all=0.10 learn

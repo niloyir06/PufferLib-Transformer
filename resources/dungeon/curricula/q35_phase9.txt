@@ -1,0 +1,2 @@
+# Phase 9: Fixed-weight (no `learn`) M2 + M4 lift with strong M3/M5/M6 (24%) and hard multi-mech (20%) retention
+stage M2/easy=0.24 drill6=0.10 M4/easy=0.14 drill3/easy=0.04 drill3/hard=0.04 M3/easy=0.08 M5/easy=0.08 M6/easy=0.08 triples/hard=0.10 fours/hard=0.10

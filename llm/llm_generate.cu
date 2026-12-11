@@ -448,11 +448,19 @@ __global__ void llm_gather_varlen_last_kernel(llm_t* __restrict__ dst,
 
 // Advance per-sequence KV positions for all non-finished sequences in multi-turn decode
 __global__ void llm_mt_decode_advance_kernel(int* __restrict__ pos_b,
-        const unsigned char* __restrict__ finished, DecodeStepState* st, int B, int max_T) {
+        unsigned char* __restrict__ finished, DecodeStepState* st, int B, int max_T) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         st->step += 1;
         for (int b = 0; b < B; b++) {
-            if (!finished[b] && pos_b[b] < max_T) pos_b[b] += 1;
+            if (!finished[b]) {
+                if (pos_b[b] + 1 < max_T) {
+                    pos_b[b] += 1;
+                } else {
+                    pos_b[b] = max_T;
+                    finished[b] = 1;
+                    st->done_count += 1;
+                }
+            }
         }
     }
 }
@@ -916,11 +924,12 @@ __global__ void llm_sample_logits_kernel(
                 float cum_e = 0.0f;
                 float p_target = (top_p > 0.0f && top_p < 1.0f) ? (top_p * sum_e_all) : 1e30f;
                 int k_target = (top_k > 0 && top_k < V) ? top_k : V;
+                bool has_k = (top_k > 0 && top_k < V);
                 for (int bi = 0; bi < 256; bi++) {
                     cum_cnt += s_hist[bi];
                     cum_e += s_phist[bi];
                     c_bin = bi;
-                    if (cum_cnt >= k_target || cum_e >= p_target) break;
+                    if (has_k ? (cum_cnt >= k_target) : (cum_e >= p_target)) break;
                 }
                 s_idx[0] = c_bin;
                 s_idx[1] = cum_cnt;
@@ -1000,7 +1009,7 @@ __global__ void llm_sample_logits_kernel(
                 float best_g = -1e30f;
                 int best_v = chosen;
                 curandStatePhilox4_32_10_t rng;
-                uint64_t rng_seq = ((uint64_t)(uint32_t)b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
+                uint64_t rng_seq = ((uint64_t)rng_b << 32) | ((uint64_t)(uint32_t)step << 12) | (uint64_t)threadIdx.x;
                 curand_init(seed, rng_seq, 0, &rng);
                 for (int v = threadIdx.x; v < V; v += blockDim.x) {
                     float z = llm_to_f32(row[v]) * inv_T;

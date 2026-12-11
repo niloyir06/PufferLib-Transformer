@@ -1,0 +1,2 @@
+# Phase 8: Fixed-weight (no `learn`) final push to 90%+ check (M2/M3/M4 focus) + 20% hard multi-mechanic retention for ladder
+stage M2/easy=0.30 drill6=0.10 M3/easy=0.17 M4/easy=0.14 drill3/easy=0.05 M5/easy=0.02 M6/easy=0.02 triples/hard=0.10 fours/hard=0.10
