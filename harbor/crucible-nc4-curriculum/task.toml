@@ -1,0 +1,24 @@
+schema_version = "1.4"
+
+[task]
+name = "skillgym/crucible-nc4-curriculum"
+description = "Maximize an RL agent's held-out solve rate on Crucible-NC4 (4-mode 3-tier crafting + 4-way mid-episode control rotation + real-time hazards + safe abort, pure egocentric view with no compass) using only level generation/selection and manual curriculum design."
+keywords = ["reinforcement-learning", "ppo", "curriculum", "level-generation", "gpu"]
+
+[metadata]
+category = "ml-research"
+pass_threshold_mean = 0.90
+pass_threshold_min = 0.85
+
+[agent]
+timeout_sec = 3600.0
+
+[verifier]
+timeout_sec = 2700.0
+
+[environment]
+build_timeout_sec = 1800.0
+cpus = 8
+memory_mb = 16384
+storage_mb = 20480
+gpus = 1

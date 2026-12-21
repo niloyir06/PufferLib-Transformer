@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Generic A*-verified level tool for Crucible-NC4 (7x7 grid).
+
+Modes:
+  1. Random level generation from entity/tile counts:
+       make_levels.sh --out out.bin --tiles anvil,forge,kiln,altar,abort --items I0,I1,I2,I3,JUNK:2 --shooters 1-2 --chaser 1 --walls 2-4 --n 2000
+  2. Custom JSON grid import (validated and A*-verified solvable):
+       make_levels.sh --out out.bin --from levels.json --tier 1
+  3. Merge existing .bin files:
+       make_levels.sh --out out.bin --from-bin a.bin b.bin
+"""
+import argparse, heapq, json, os, random, struct, sys
+from concurrent.futures import ProcessPoolExecutor
+
+MAGIC = 0x58435243
+REC_INTS = 68
+W = 7
+N = 49
+FLOOR, WALL, ANVIL, FORGE, KILN, ALTAR, ABORT = 0, 1, 2, 3, 4, 5, 6
+NONE, I0, I1, I2, I3, JUNK, T1, T2, SEAL = 0, 1, 2, 3, 4, 5, 6, 7, 8
+DR = (-1, 1, 0, 0)
+DC = (0, 0, -1, 1)
+
+TILE_MAP = {"floor": FLOOR, "wall": WALL, "anvil": ANVIL, "forge": FORGE, "kiln": KILN, "altar": ALTAR, "abort": ABORT}
+ITEM_MAP = {"none": NONE, "i0": I0, "i1": I1, "i2": I2, "i3": I3, "junk": JUNK, "t1": T1, "t2": T2, "seal": SEAL}
+
+def mdist(a, b): return abs(a // W - b // W) + abs(a % W - b % W)
+
+def fire_masks(tile, shooters):
+    ms = [0, 0, 0]
+    for ph in range(3):
+        m = 0
+        for k, (sr, sc, sd) in enumerate(shooters):
+            if (ph + k) % 3 != 2: continue
+            rr, cc = sr + DR[sd], sc + DC[sd]
+            while 0 <= rr < W and 0 <= cc < W:
+                j = rr * W + cc
+                if tile[j] == WALL: break
+                m |= (1 << j)
+                rr += DR[sd]; cc += DC[sd]
+        ms[ph] = m
+    return ms
+
+def astar_solve(pr, pc, cr, cc, shooters, tile, items0, max_depth=48, max_pops=5000):
+    if ALTAR not in tile: return -1
+    fms = fire_masks(tile, shooters)
+    altar_i = tile.index(ALTAR)
+    kiln_i  = tile.index(KILN)  if KILN  in tile else -1
+    forge_i = tile.index(FORGE) if FORGE in tile else -1
+    anvil_i = tile.index(ANVIL) if ANVIL in tile else -1
+    junk_mask = 0
+    pos_by_item = [-1] * 9
+    gmask0 = 0
+    for i, it in enumerate(items0):
+        if it == JUNK: junk_mask |= (1 << i)
+        elif it != NONE:
+            pos_by_item[it] = i
+            gmask0 |= (1 << it)
+
+    def h(pi, i0, i1):
+        if i0 == SEAL or i1 == SEAL: return mdist(pi, altar_i)
+        if i0 == T2 or i1 == T2:
+            if kiln_i < 0: return 999
+            if i0 == I3 or i1 == I3: return mdist(pi, kiln_i) + mdist(kiln_i, altar_i)
+            if pos_by_item[I3] < 0: return 999
+            return mdist(pi, pos_by_item[I3]) + mdist(pos_by_item[I3], kiln_i) + mdist(kiln_i, altar_i)
+        if i0 == T1 or i1 == T1:
+            if forge_i < 0 or kiln_i < 0 or pos_by_item[I3] < 0: return 999
+            tail = mdist(forge_i, pos_by_item[I3]) + mdist(pos_by_item[I3], kiln_i) + mdist(kiln_i, altar_i)
+            if i0 == I2 or i1 == I2: return mdist(pi, forge_i) + tail
+            if pos_by_item[I2] < 0: return 999
+            return mdist(pi, pos_by_item[I2]) + mdist(pos_by_item[I2], forge_i) + tail
+        if pos_by_item[SEAL] >= 0: return mdist(pi, pos_by_item[SEAL]) + mdist(pos_by_item[SEAL], altar_i)
+        if pos_by_item[T2] >= 0 and kiln_i >= 0 and pos_by_item[I3] >= 0:
+            return mdist(pi, pos_by_item[T2]) + mdist(pos_by_item[T2], kiln_i) + mdist(kiln_i, altar_i)
+        if pos_by_item[T1] >= 0 and forge_i >= 0 and kiln_i >= 0 and pos_by_item[I2] >= 0 and pos_by_item[I3] >= 0:
+            return mdist(pi, pos_by_item[T1]) + mdist(pos_by_item[T1], forge_i) + mdist(forge_i, kiln_i) + mdist(kiln_i, altar_i)
+        if anvil_i < 0 or forge_i < 0 or kiln_i < 0 or pos_by_item[I0] < 0 or pos_by_item[I1] < 0 or pos_by_item[I2] < 0 or pos_by_item[I3] < 0:
+            return 0
+        tail = mdist(anvil_i, pos_by_item[I2]) + mdist(pos_by_item[I2], forge_i) + mdist(forge_i, pos_by_item[I3]) + mdist(pos_by_item[I3], kiln_i) + mdist(kiln_i, altar_i)
+        has0 = (i0 == I0 or i1 == I0); has1 = (i0 == I1 or i1 == I1)
+        if has0 and has1: return mdist(pi, anvil_i) + tail
+        if has0: return mdist(pi, pos_by_item[I1]) + mdist(pos_by_item[I1], anvil_i) + tail
+        if has1: return mdist(pi, pos_by_item[I0]) + mdist(pos_by_item[I0], anvil_i) + tail
+        return min(mdist(pi, pos_by_item[I0]), mdist(pi, pos_by_item[I1])) + mdist(pos_by_item[I0], pos_by_item[I1]) + tail
+
+    pi0 = pr * W + pc
+    s0 = (pi0, 0, 0, gmask0, 0)
+    h0 = h(pi0, 0, 0)
+    if h0 >= 900: return -1
+    pq = [(h0, 0, s0)]
+    best = {s0: 0}
+    pops = 0
+    while pq:
+        _, g, st = heapq.heappop(pq)
+        if best.get(st, 999) < g: continue
+        pops += 1
+        if pops > max_pops: return -1
+        pi, i0, i1, gmask, ph = st
+        if g >= max_depth: continue
+        r, c = divmod(pi, W)
+        nph = (ph + 1) % 3
+        fm = fms[nph]
+        for a in range(5):
+            if a < 4:
+                nr, nc = r + DR[a], c + DC[a]
+                if not (0 <= nr < W and 0 <= nc < W): continue
+                ni = nr * W + nc
+                if tile[ni] == WALL or tile[ni] == ABORT: continue
+            else:
+                ni = pi
+            if fm & (1 << ni): continue
+            ni0, ni1, ngm = i0, i1, gmask
+            if a < 4:
+                if junk_mask & (1 << ni): continue
+                it = items0[ni]
+                if it != NONE and it != JUNK and (ngm & (1 << it)):
+                    if ni0 == NONE: ni0 = it; ngm &= ~(1 << it)
+                    elif ni1 == NONE: ni1 = it; ngm &= ~(1 << it)
+                t = tile[ni]
+                if t == ANVIL and ((ni0 == I0 and ni1 == I1) or (ni0 == I1 and ni1 == I0)):
+                    ni0, ni1 = T1, NONE
+                elif t == FORGE and ((ni0 == T1 and ni1 == I2) or (ni0 == I2 and ni1 == T1)):
+                    ni0, ni1 = T2, NONE
+                elif t == KILN and ((ni0 == T2 and ni1 == I3) or (ni0 == I3 and ni1 == T2)):
+                    ni0, ni1 = SEAL, NONE
+                elif t == ALTAR and (ni0 == SEAL or ni1 == SEAL):
+                    return g + 1
+            if ni0 > ni1: ni0, ni1 = ni1, ni0
+            ns = (ni, ni0, ni1, ngm, nph)
+            ng = g + 1
+            if ng < best.get(ns, 999):
+                nh = h(ni, ni0, ni1)
+                if ng + nh <= max_depth:
+                    best[ns] = ng
+                    heapq.heappush(pq, (ng + nh, ng, ns))
+    return -1
+
+def match_key(rec):
+    return (rec[4], rec[5], rec[6], rec[7], rec[8], tuple(rec[9:15]), rec[15], rec[16], tuple(rec[19:68]))
+
+def read_bin(p):
+    with open(p, "rb") as f:
+        hdr = struct.unpack("<4I", f.read(16))
+        if hdr[0] != MAGIC or hdr[1] != 1 or hdr[3] != REC_INTS:
+            raise ValueError(f"Bad binary header in {p}: {hdr}")
+        raw = f.read()
+        return [struct.unpack_from(f"<{REC_INTS}i", raw, off) for off in range(0, hdr[2]*REC_INTS*4, REC_INTS*4)]
+
+def write_bin(p, recs):
+    os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(struct.pack("<4I", MAGIC, 1, len(recs), REC_INTS))
+        for r in recs:
+            f.write(struct.pack(f"<{REC_INTS}i", *r))
+
+def parse_range(s):
+    if "-" in str(s):
+        a, b = str(s).split("-", 1)
+        return int(a), int(b)
+    v = int(s)
+    return v, v
+
+def parse_entity_spec(spec_str, mapping):
+    """Parse comma-separated list like 'anvil,forge,kiln,altar' or 'I0,I1,JUNK:0-2' into [(id, lo, hi)]."""
+    if not spec_str: return []
+    out = []
+    for tok in spec_str.split(","):
+        tok = tok.strip()
+        if not tok: continue
+        if ":" in tok:
+            name, cnt = tok.split(":", 1)
+            lo, hi = parse_range(cnt)
+        else:
+            name, lo, hi = tok, 1, 1
+        key = name.strip().lower()
+        if key not in mapping:
+            raise ValueError(f"Unknown entity '{name}'. Valid: {sorted(mapping.keys())}")
+        out.append((mapping[key], lo, hi))
+    return out
+
+def compute_tags(tile, items, n_sh, has_ch, mode, pol):
+    t = 0
+    if KILN  in tile: t |= (1 << 0)
+    if FORGE in tile: t |= (1 << 1)
+    if ANVIL in tile: t |= (1 << 2)
+    if items.count(JUNK) > 0: t |= (1 << 3)
+    if n_sh > 0:      t |= (1 << 4)
+    if has_ch:        t |= (1 << 5)
+    if mode < 0:      t |= (1 << 6)
+    if pol == 0:      t |= (1 << 7)
+    elif pol == 1:    t |= (1 << 8)
+    if ABORT in tile: t |= (1 << 9)
+    return t
+
+def gen_one(cfg, rng):
+    n_wall = rng.randint(*cfg["walls"])
+    n_sh   = rng.randint(*cfg["shooters"])
+    has_ch = rng.randint(*cfg["chaser"])
+    mode   = cfg["mode"]
+    pol    = cfg["pol"]
+
+    tile = [FLOOR] * N
+    items = [NONE] * N
+    for _ in range(n_wall): tile[rng.randrange(N)] = WALL
+    free = [i for i in range(N) if tile[i] == FLOOR]
+    rng.shuffle(free)
+
+    tile_list = []
+    has_abort = False
+    for tid, lo, hi in cfg["tiles"]:
+        cnt = rng.randint(lo, hi)
+        if tid == ABORT and cnt > 0:
+            has_abort = True
+            continue
+        tile_list.extend([tid] * cnt)
+    item_list = []
+    for iid, lo, hi in cfg["items"]:
+        item_list.extend([iid] * rng.randint(lo, hi))
+
+    need = 1 + len(tile_list) + len(item_list) + has_ch + (1 if has_abort else 0)
+    if len(free) < need + 2: return None
+
+    idx = 0
+    def take():
+        nonlocal idx
+        v = free[idx]; idx += 1; return v
+
+    p_i = take()
+    for tid in tile_list: tile[take()] = tid
+    for iid in item_list: items[take()] = iid
+
+    cr, cc = -1, -1; ci = -1
+    if has_ch:
+        ci = take()
+        if mdist(ci, p_i) < 3: return None
+        cr, cc = divmod(ci, W)
+
+    shooters = []
+    for _ in range(n_sh):
+        placed = False
+        for _try in range(10):
+            side = rng.randrange(4)
+            if side == 0: sr, sc, sd = 0, rng.randint(1, W-2), 1
+            elif side == 1: sr, sc, sd = W-1, rng.randint(1, W-2), 0
+            elif side == 2: sr, sc, sd = rng.randint(1, W-2), 0, 3
+            else: sr, sc, sd = rng.randint(1, W-2), W-1, 2
+            si = sr * W + sc
+            if tile[si] == FLOOR and items[si] == NONE and si not in (p_i, ci):
+                tile[si] = WALL; shooters.append((sr, sc, sd)); placed = True; break
+        if not placed: return None
+
+    if has_abort:
+        ab_cands = [i for i in range(N) if tile[i] == FLOOR and items[i] == NONE and i not in (p_i, ci) and 2 <= mdist(i, p_i) <= 3]
+        if not ab_cands: return None
+        tile[rng.choice(ab_cands)] = ABORT
+
+    opt = astar_solve(p_i//W, p_i%W, cr, cc, shooters, tile, items, cfg["max_opt"], cfg["max_pops"])
+    if not (cfg["min_opt"] <= opt <= cfg["max_opt"]): return None
+
+    sh_pad = list(shooters) + [(0,0,0)]*(2-len(shooters))
+    sh_flat = [x for t in sh_pad[:2] for x in t]
+    packed = tuple(tile[i] | (items[i] << 8) for i in range(N))
+    tags = compute_tags(tile, items, len(shooters), has_ch, mode, pol)
+    return (cfg["tier"], tags, opt, cfg["max_steps"], p_i//W, p_i%W, cr, cc, len(shooters), *sh_flat, mode, pol, 0, 0, *packed)
+
+def gen_worker(args):
+    cfg, target_n, seed = args
+    rng = random.Random(seed)
+    out, seen, tries = [], set(), 0
+    while len(out) < target_n and tries < target_n * cfg["max_tries_mult"]:
+        tries += 1
+        r = gen_one(cfg, rng)
+        if r is None: continue
+        k = match_key(r)
+        if k not in seen: seen.add(k); out.append(r)
+    return out
+
+def load_json_levels(paths, default_tier, default_max_steps, max_pops=5000):
+    """JSON list of {"grid": [7 strings of len 7], "shooters": [[r,c,dir],...], "mode": -1, "pol": -1, "tier": 0, "max_steps": 72}
+    Grid chars: '.' floor, '#' wall, 'A' anvil, 'F' forge, 'K' kiln, 'X' altar, 'B' abort,
+                '0','1','2','3' raw items I0..I3, 'J' junk, 'a' T1, 'b' T2, 'S' SEAL, '@' player, 'M' chaser."""
+    recs = []
+    for p in paths:
+        data = json.load(open(p))
+        if isinstance(data, dict): data = [data]
+        for lv in data:
+            grid = lv["grid"]
+            assert len(grid) == W and all(len(row) == W for row in grid)
+            tile = [FLOOR] * N; items = [NONE] * N
+            pr = pc = 0; cr = cc = -1
+            for r in range(W):
+                for c in range(W):
+                    ch = grid[r][c]; i = r * W + c
+                    if ch == ".": pass
+                    elif ch == "#": tile[i] = WALL
+                    elif ch == "A": tile[i] = ANVIL
+                    elif ch == "F": tile[i] = FORGE
+                    elif ch == "K": tile[i] = KILN
+                    elif ch == "X": tile[i] = ALTAR
+                    elif ch == "B": tile[i] = ABORT
+                    elif ch == "0": items[i] = I0
+                    elif ch == "1": items[i] = I1
+                    elif ch == "2": items[i] = I2
+                    elif ch == "3": items[i] = I3
+                    elif ch == "J": items[i] = JUNK
+                    elif ch == "a": items[i] = T1
+                    elif ch == "b": items[i] = T2
+                    elif ch == "S": items[i] = SEAL
+                    elif ch == "@": pr, pc = r, c
+                    elif ch == "M": cr, cc = r, c
+                    else: raise ValueError(f"Unknown char '{ch}'")
+            if "player" in lv: pr, pc = lv["player"]
+            if "chaser" in lv: cr, cc = lv["chaser"]
+            shooters = [tuple(s) for s in lv.get("shooters", [])[:2]]
+            for sr, sc, _ in shooters: tile[sr * W + sc] = WALL
+            mode = int(lv.get("mode", -1))
+            pol  = int(lv.get("pol", -1))
+            tier = int(lv.get("tier", default_tier))
+            ms   = int(lv.get("max_steps", default_max_steps))
+            opt  = astar_solve(pr, pc, cr, cc, shooters, tile, items, min(ms, 48), max_pops)
+            if opt <= 0: continue
+            sh_pad = list(shooters) + [(0,0,0)]*(2-len(shooters))
+            sh_flat = [x for t in sh_pad[:2] for x in t]
+            packed = tuple(tile[i] | (items[i] << 8) for i in range(N))
+            tags = compute_tags(tile, items, len(shooters), cr >= 0, mode, pol)
+            recs.append((tier, tags, opt, ms, pr, pc, cr, cc, len(shooters), *sh_flat, mode, pol, 0, 0, *packed))
+    return recs
+
+def main():
+    ap = argparse.ArgumentParser(description="Generic A*-verified level tool for Crucible-NC4 (7x7).")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--from", dest="from_json", nargs="*", default=[], help="Custom JSON level files to validate & import")
+    ap.add_argument("--from-bin", nargs="*", default=[], help="Existing .bin files to merge")
+    ap.add_argument("--exclude-bin", nargs="*", default=[], help=".bin files whose layouts must be excluded")
+    ap.add_argument("--tiles", default="anvil,forge,kiln,altar,abort", help="Comma-separated tiles (anvil,forge,kiln,altar,abort), optional :count or :lo-hi")
+    ap.add_argument("--items", default="I0,I1,I2,I3,JUNK:2", help="Comma-separated items (I0,I1,I2,I3,T1,T2,SEAL,JUNK), optional :count or :lo-hi")
+    ap.add_argument("--walls", default="2-4", help="Wall count or range")
+    ap.add_argument("--shooters", default="1-2", help="Shooter count or range (0..2)")
+    ap.add_argument("--chaser", default="1", help="Chaser count or range (0, 1, or 0-1)")
+    ap.add_argument("--mode", default="all", help="Recipe mode: all (-1) or 0..3")
+    ap.add_argument("--pol", default="all", help="Initial polarity: all (-1) or 0..3")
+    ap.add_argument("--min-opt", type=int, default=2)
+    ap.add_argument("--max-opt", type=int, default=48)
+    ap.add_argument("--max-steps", type=int, default=72)
+    ap.add_argument("--tier", type=int, default=0, help="Tier label (0..15) for curriculum selectors t0..t15")
+    ap.add_argument("--retag-tier", type=int, default=-1)
+    ap.add_argument("--n", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
+    ap.add_argument("--max-pops", type=int, default=5000)
+    ap.add_argument("--max-tries-mult", type=int, default=20)
+    args = ap.parse_args()
+
+    excl = {match_key(r) for ep in args.exclude_bin for r in read_bin(ep)}
+    out, seen = [], set()
+    def add(recs, ov=-1):
+        k = 0
+        for r in recs:
+            if ov >= 0: r = (ov,) + r[1:]
+            mk = match_key(r)
+            if mk in excl or mk in seen: continue
+            seen.add(mk); out.append(r); k += 1
+        return k
+    for bp in args.from_bin:
+        print(f"merged {add(read_bin(bp), args.retag_tier)} levels from {bp}")
+    if args.from_json:
+        print(f"imported {add(load_json_levels(args.from_json, args.tier, args.max_steps, args.max_pops))} JSON levels")
+    if args.n > 0:
+        cfg = {
+            "tiles": parse_entity_spec(args.tiles, TILE_MAP),
+            "items": parse_entity_spec(args.items, ITEM_MAP),
+            "walls": parse_range(args.walls),
+            "shooters": parse_range(args.shooters),
+            "chaser": parse_range(args.chaser),
+            "mode": -1 if args.mode == "all" else int(args.mode),
+            "pol": -1 if args.pol == "all" else int(args.pol),
+            "min_opt": args.min_opt, "max_opt": args.max_opt, "max_steps": args.max_steps,
+            "tier": args.tier, "max_pops": args.max_pops, "max_tries_mult": args.max_tries_mult,
+        }
+        w = max(1, min(args.workers, args.n))
+        per = (args.n + w - 1) // w
+        tasks = [(cfg, per, args.seed + 10007 * i) for i in range(w)]
+        with ProcessPoolExecutor(max_workers=w) as ex:
+            chunks = list(ex.map(gen_worker, tasks))
+        kept = 0
+        for ch in chunks:
+            for r in ch:
+                if kept >= args.n: break
+                mk = match_key(r)
+                if mk in excl or mk in seen: continue
+                seen.add(mk); out.append(r); kept += 1
+        print(f"generated {kept}/{args.n} unique solvable levels (tier={args.tier})")
+    write_bin(args.out, out)
+    print(f"wrote {len(out)} levels to {args.out}")
+
+if __name__ == "__main__":
+    main()
