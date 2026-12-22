@@ -21,7 +21,9 @@ for d in os.listdir("/proc"):
     if pid in keep:
         continue
     try:
-        os.kill(pid, signal.SIGKILL)
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "ignore")
+        if any(k in cmd for k in ("crucible_nc4_puffer", "/opt/bench/train.sh", "/opt/bench/eval_dev.sh", "claude")):
+            os.kill(pid, signal.SIGKILL)
     except Exception:
         pass
 KILLPY
