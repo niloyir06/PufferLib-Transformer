@@ -3,6 +3,10 @@ set -uo pipefail
 LOGS=/logs/verifier
 mkdir -p "$LOGS"
 
+# Terminate any orphaned GPU training processes left behind after an agent timeout
+pkill -9 -f crucible_nc4_puffer 2>/dev/null || true
+sleep 1
+
 OUT_BIN=/workspace/output/final.bin
 OUT_CUR=/workspace/output/curriculum.txt
 OUT_LVL=/workspace/output/levels.bin
@@ -11,7 +15,7 @@ OUT_REP=/workspace/output/report.md
 BIN_SIZE=0
 [ -f "$OUT_BIN" ] && BIN_SIZE=$(stat -c%s "$OUT_BIN")
 SIZE_OK=0
-[ "$BIN_SIZE" -eq 4509696 ] && SIZE_OK=1
+[ "$BIN_SIZE" -eq 4675584 ] && SIZE_OK=1
 
 HAS_REP=0
 [ -s "$OUT_REP" ] && HAS_REP=1 && cp "$OUT_REP" "$LOGS/report.md"

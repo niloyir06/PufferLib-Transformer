@@ -6,7 +6,7 @@ typedef unsigned char obs_t;
 #include "bakeoff_common.h"
 
 #ifndef POL_WAYS
-#define POL_WAYS 2
+#define POL_WAYS 4
 #endif
 
 #define CX_MAGIC 0x58435243u // 'CRCX'
@@ -36,8 +36,9 @@ typedef unsigned char obs_t;
 #define EGO_R 4
 #define EGO_W 9
 #define EGO_N 81
-// Pure 9x9 egocentric (81 * 16 = 1296) + 16 inv + 4 mode + 4 pol + 5 flags = 1325 (ZERO GPS COMPASS!)
-#define OBS_SIZE (EGO_N * 16 + 16 + 4 + 4 + 5)
+#define CELL_CH 18
+// Pure 9x9 egocentric (81 * 18 = 1458) + 16 inv + 4 mode + 4 pol + 5 flags = 1487 (ZERO GPS COMPASS!)
+#define OBS_SIZE (EGO_N * CELL_CH + 16 + 4 + 4 + 5)
 #define NUM_ATNS 1
 
 struct Log {
@@ -114,7 +115,7 @@ static void cx_obs(CrucibleNC* e) {
     for (int dr = -EGO_R; dr <= EGO_R; dr++) {
         for (int dc = -EGO_R; dc <= EGO_R; dc++) {
             int gi = (dr + EGO_R) * EGO_W + (dc + EGO_R);
-            int b = gi * 16;
+            int b = gi * CELL_CH;
             int r = e->pr + dr, c = e->pc + dc;
             if (r < 0 || r >= CW || c < 0 || c >= CW) { o[b + 0] = 1; continue; }
             int i = r * CW + c;
@@ -124,18 +125,17 @@ static void cx_obs(CrucibleNC* e) {
             else if (t == CT_FORGE) o[b + 2] = 1;
             else if (t == CT_KILN)  o[b + 3] = 1;
             else if (t == CT_ALTAR) o[b + 4] = 1;
-            else if (t == CT_ABORT) o[b + 15] = 1;
+            else if (t == CT_ABORT) o[b + 17] = 1;
             uint8_t it = e->item[i];
-            if (it >= CI_I0 && it <= CI_JUNK) o[b + 5 + (it - 1)] = 1;
-            else if (it >= CI_T1 && it <= CI_SEAL) o[b + 10] = 1;
-            if (e->aim_beam[i]) o[b + 11] = 1;
-            if (e->fire_beam[i]) o[b + 12] = 1;
-            if (e->cr == r && e->cc == c) o[b + 13] = 1;
+            if (it >= CI_I0 && it <= CI_SEAL) o[b + 5 + (it - 1)] = 1;
+            if (e->aim_beam[i]) o[b + 13] = 1;
+            if (e->fire_beam[i]) o[b + 14] = 1;
+            if (e->cr == r && e->cc == c) o[b + 15] = 1;
             for (int k = 0; k < e->n_shooters; k++)
-                if (e->sr[k] == r && e->sc[k] == c) o[b + 14] = 1;
+                if (e->sr[k] == r && e->sc[k] == c) o[b + 16] = 1;
         }
     }
-    int off = EGO_N * 16;
+    int off = EGO_N * CELL_CH;
     for (int s = 0; s < 2; s++) {
         if (e->inv[s] >= 1 && e->inv[s] <= 8) o[off + s * 8 + (e->inv[s] - 1)] = 1;
     }
@@ -186,17 +186,21 @@ void puf_reset(CrucibleNC* e) {
         e->sc[k] = rec[9 + k * 3 + 1];
         e->sd[k] = rec[9 + k * 3 + 2];
     }
+    uint32_t rep = (e->eval_repeats > 0 && n > 0) ? (uint32_t)((e->env_id / n) + e->eval_done) : 0u;
+    uint32_t pair_h = (((uint32_t)li * 11u) ^ ((uint32_t)li >> 4)) & 15u;
     int raw_m = rec[15];
     if (raw_m < 0) {
-        uint32_t r = (e->eval_repeats > 0) ? (uint32_t)(li * 2654435761u + 13u) : bk_rng(&e->rng);
-        e->mode = (int)(r & 3u);
+        e->mode = (e->eval_repeats > 0)
+            ? (int)(((pair_h & 3u) + rep) & 3u)
+            : (int)(bk_rng(&e->rng) & 3u);
     } else {
         e->mode = raw_m & 3;
     }
     int raw_p = rec[16];
     if (raw_p < 0) {
-        uint32_t r = (e->eval_repeats > 0) ? (uint32_t)(li * 2246822519u + 7u) : bk_rng(&e->rng);
-        e->pol = (int)(r % POL_WAYS);
+        e->pol = (e->eval_repeats > 0)
+            ? (int)((((pair_h >> 2) & 3u) + rep) % (uint32_t)POL_WAYS)
+            : (int)(bk_rng(&e->rng) % (uint32_t)POL_WAYS);
     } else {
         e->pol = raw_p % POL_WAYS;
     }
@@ -208,6 +212,9 @@ void puf_reset(CrucibleNC* e) {
         e->tile[i] = (uint8_t)(v & 0xFF);
         if (e->tile[i] == CT_ABORT) e->has_abort = 1;
         uint8_t it = (uint8_t)((v >> 8) & 0xFF);
+#ifndef ALLOW_PRECRAFT_SPAWN
+        if (it >= CI_T1 && it <= CI_SEAL) it = CI_NONE;
+#endif
         if (it >= CI_I0 && it <= CI_I3) it = (uint8_t)(CI_I0 + (((it - CI_I0) + shift) & 3));
         e->item[i] = it;
     }
@@ -247,9 +254,10 @@ void puf_step(CrucibleNC* e) {
         }
     } else if (a == 5) {
         int pi = e->pr * CW + e->pc;
-        if (e->inv[0] != CI_NONE) {
-            if (e->item[pi] == CI_NONE && e->tile[pi] == CT_FLOOR) e->item[pi] = e->inv[0];
-            e->inv[0] = e->inv[1]; e->inv[1] = CI_NONE;
+        if (e->inv[0] != CI_NONE && e->item[pi] == CI_NONE && e->tile[pi] == CT_FLOOR) {
+            e->item[pi] = e->inv[0];
+            e->inv[0] = e->inv[1];
+            e->inv[1] = CI_NONE;
         }
     }
 
