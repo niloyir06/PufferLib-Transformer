@@ -101,7 +101,9 @@ harbor/crucible-nc4-curriculum/
 | --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | **Oracle (`solve.sh`)** | `v2-oracle-2` | `20m 32s` | `94.12%` / `95.17%` | `94.70%` / `93.53%` / `94.09%` | **`94.11%`** | **`1`** | `0` overlap, `ARG NVCC_ARCH=multi` |
 | **Baselines** | `flat_target` / `cli_only_1b` | — | `0.00%` / `0.00%` | `0.00%` | `0.00%` | `0` | Raw-items-only blocks naive CLI |
+| **Claude Opus 5.5 (`high`)** | `v2-high-1` | `79m 11s` | `93.75%` / `94.07%` | *(GPU err)*\* / `94.38%` / `94.46%` | — | `0` | Built winning corridor curriculum, timed out before `report.md` |
 | **Claude Opus 5.5 (`xhigh`)** | `v2-xhigh-1` | `61m 10s` | — *(timeout)* | — | `0.00%` | `0` | `c1` hit `93.4%` s1, collapsed `54.8%` s2 / `0%` s3 |
 | **Claude Opus 5.5 (`xhigh`)** | `v2-xhigh-2` | `82m 27s` | `95.75%` / `96.58%` | `96.46%` / *(GPU err)*\* / `96.09%` | — | `0` | Built winning corridor curriculum, timed out before `report.md` |
+| **Claude Opus 5.5 (`xhigh`)** | `v2-xhigh-3` | `61m 11s` | — *(timeout)* | — | `0.00%` | `0` | `c2` hit `95.1%` 3-seed dev (`94.6/95.7/95.1`), timed out optimizing `c3–c5` |
 
-*\*`v2-xhigh-2` hit a leftover-process GPU contention error on `s2` prior to adding `pkill -9 -f crucible_nc4_puffer` in `tests/test.sh` (fixed in this revision).*
+*\*`v2-xhigh-2` and `v2-high-1` hit leftover-process GPU contention (`pkill` missing from minimal Ubuntu image) and clock-blind timeouts before restoring the 60-minute note in `instruction.md` and replacing `pkill` with a zero-dependency `/proc` reaper in `tests/test.sh`.*

@@ -24,7 +24,7 @@ Maximize a locked RL policy's unseen test solve rate on **Crucible-NC4** using *
 - **Curriculum format (`/opt/bench/bakeoff_common.h`):** Multi-stage manual schedules (`stage <sel>=<w> ... [until_solve=<r>] [steps=<N>M]`), selectors `all`, `tN`, `tA-B`, `bK`, `!bK`, `oA-B`, and `/` conjunctions. `auto` and `learn` are disabled.
 
 ## Deliverables & Grading
-Write all four required outputs to `/workspace/output/` before finishing:
+Write all four required outputs to `/workspace/output/` before the 60-minute agent timeout:
 1. `/workspace/output/levels.bin` — final training level pool (`0` overlap with `heldout_dev` and `heldout_test`)
 2. `/workspace/output/curriculum.txt` — manual stage curriculum
 3. `/workspace/output/final.bin` — trained `4×256` checkpoint (`4,675,584` bytes)

@@ -3,8 +3,28 @@ set -uo pipefail
 LOGS=/logs/verifier
 mkdir -p "$LOGS"
 
-# Terminate any orphaned GPU training processes left behind after an agent timeout
-pkill -9 -f crucible_nc4_puffer 2>/dev/null || true
+# Terminate any orphaned agent/GPU processes left behind after an agent timeout (no procps dependency)
+python3 - << 'KILLPY'
+import os, signal
+keep = {1, os.getpid()}
+p = os.getppid()
+while p > 1 and p not in keep:
+    keep.add(p)
+    try:
+        p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+    except Exception:
+        break
+for d in os.listdir("/proc"):
+    if not d.isdigit():
+        continue
+    pid = int(d)
+    if pid in keep:
+        continue
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+KILLPY
 sleep 1
 
 OUT_BIN=/workspace/output/final.bin
