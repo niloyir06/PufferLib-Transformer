@@ -87,12 +87,14 @@ harbor/crucible-dag-curriculum/
 
 ## Calibration Results (v3 on AWS L40S)
 
-All 4 Harbor trials below ran end-to-end with `0` timeouts, `0` crashes, `0` dev/test overlap, `size_ok = 1`, `cur_ok = 1`, and `has_report = 1`:
+All 6 Harbor trials below ran end-to-end with `0` timeouts, `0` crashes, `0` dev/test overlap, `size_ok = 1`, `cur_ok = 1`, and `has_report = 1`:
 
-| Agent / Effort | Trial | Runtime | Submitted Dev / Test | 3-Seed Reverify Test (s1 / s2 / s3) | Mean / Min | Reward | Notes |
+| Agent / Effort | Trial | Total Runtime (Agent) | Submitted Dev / Test | 3-Seed Reverify Test (s1 / s2 / s3) | Mean / Min | Reward | Notes |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | **Baselines** | `flat_target` / `no_abort_tribute` | — | `0.00%` / `0.00%` | — | `0.00%` | `0` | Collapses to `ABORT` (`99.98%`) or `TRIBUTE` |
-| **Oracle (`solve.sh`)** | `dag-v3-oracle-2` | `24m 48s` | `90.55%` / `92.21%` | `92.55%` / `92.60%` / `93.92%` | **`93.02%` / `92.55%`** | **`1`** | `0` overlap, `ARG NVCC_ARCH=multi` |
-| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-1` | `33m 23s` | `0.05%` / `0.00%` | `0.00%` / `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0` | Solved hazard-free `7×7` DAG (`70%`), stalled on shooters+chaser |
-| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-2` | `63m 16s` | `86.99%` / `87.87%` | `70.31%` / `53.08%` / `88.40%` | `70.60%` / `53.08%` | `0` | 11 iterations (`3×3` rooms `ms=400`), peaked `88.4%` s3, failed threshold |
-| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-3` | `38m 31s` | `1.27%` / `1.22%` | `2.10%` / `75.51%` / `59.25%` | `45.62%` / `2.10%` | `0` | `TRIBUTE` rooms + cumulative replay; s1 collapsed (`75.6%` abort, `22.9%` tribute) |
+| **Oracle (`solve.sh`)** | `dag-v3-oracle-2` | `24m 48s` (`10.5m`) | `90.55%` / `92.21%` | `92.55%` / `92.60%` / `93.92%` | **`93.02%` / `92.55%`** | **`1`** | `0` overlap, `ARG NVCC_ARCH=multi` |
+| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-1` | `33m 23s` (`19.1m`) | `0.05%` / `0.00%` | `0.00%` / `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0` | Solved clean `7×7` DAG (`70%`), stalled on combined hazards → `99.9%` abort |
+| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-2` | `63m 16s` (`48.5m`) | `86.99%` / `87.87%` | `70.31%` / `53.08%` / `88.40%` | `70.60%` / `53.08%` | `0` | 12 runs (`base → v10 + s2`), peaked `88.4%` s3, failed `>= 90% / >= 85%` bar |
+| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-3` | `38m 31s` (`23.8m`) | `1.27%` / `1.22%` | `2.10%` / `75.51%` / `59.25%` | `45.62%` / `2.10%` | `0` | `TRIBUTE` rooms + cumulative replay; s1 collapsed (`82.4%` trib, `14.6%` abort) |
+| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-4` | `37m 34s` (`23.4m`) | `0.00%` / `0.00%` | `0.00%` / `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0` | Mastered rooms (`ms=400`), plateaued `~65%` on combined hazards, collapsed to `98%` abort |
+| **Claude Opus 5.5 (`xhigh`)** | `dag-v3-opus-xhigh-5` | `31m 17s` (`16.3m`) | `0.00%` / `0.00%` | `0.00%` / `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0` | Hit `79%` compact `7×7`, dropped to `23–42%` on combined hazards, omitted traps (`45%` abort / `49%` timeout) |
