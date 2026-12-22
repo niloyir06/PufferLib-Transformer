@@ -122,7 +122,7 @@ def _make_dag_heuristic(tile, items0):
         return min(c_af, c_fa)
     return h, junk_mask, gmask0
 
-def astar_solve(pr, pc, cr, cc, shooters, tile, items0, max_depth=54, max_pops=12000, max_steps=84, check_chaser=True):
+def astar_solve(pr, pc, cr, cc, shooters, tile, items0, max_depth=54, max_pops=12000, max_steps=88, check_chaser=True):
     h, junk_mask, gmask0 = _make_dag_heuristic(tile, items0)
     if h is None: return -1
     fms = fire_masks(tile, shooters)
@@ -493,7 +493,7 @@ def main():
     ap.add_argument("--pol", default="all", help="Initial polarity: all (-1) or 0..3")
     ap.add_argument("--min-opt", type=int, default=2)
     ap.add_argument("--max-opt", type=int, default=54)
-    ap.add_argument("--max-steps", type=int, default=84)
+    ap.add_argument("--max-steps", type=int, default=88)
     ap.add_argument("--tier", type=int, default=0, help="Tier label (0..15) for curriculum selectors t0..t15")
     ap.add_argument("--retag-tier", type=int, default=-1)
     ap.add_argument("--n", type=int, default=0)
